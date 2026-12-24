@@ -15,46 +15,31 @@ This directory contains Docker configuration for deploying the CLMM Liquidity Pr
 
 ## Quick Start
 
-### Local Development
+### Docker Compose
 
 ```bash
-# Copy environment file
 cp .env.example .env
-# Edit .env with your values
+# Edit .env: POSTGRES_PASSWORD, and API_KEYS or JWT_SECRET, are required
 
-# Build and start all services
-docker-compose up -d
-
-# View logs
-docker-compose logs -f
-
-# Stop services
-docker-compose down
+docker compose up -d
+docker compose logs -f
+docker compose down
 ```
 
-### Docker Swarm Deployment
+The dashboard is at <http://localhost:3000>, and the API at <http://localhost:3000/api/v1>.
+The API has no port of its own: it trusts the client address that the proxy sends.
+
+### Docker Swarm
 
 ```bash
-# Initialize swarm (if not already done)
 docker swarm init
 
-# Copy and configure environment
-cp .env.example .env
-# Edit .env with production values
-
-# Deploy stack
+# Swarm does not read .env
+set -a; . ./.env; set +a
 docker stack deploy -c docker-compose.yml clmm-lp
 
-# View services
-docker service ls
-
-# View logs
 docker service logs clmm-lp_api -f
-
-# Scale services
 docker service scale clmm-lp_api=3 clmm-lp_web=3
-
-# Remove stack
 docker stack rm clmm-lp
 ```
 
@@ -88,34 +73,54 @@ docker pull ghcr.io/joaquinbejar/clmm-liquidity-provider/web:latest
 ## Running CLI Commands
 
 ```bash
-# Initialize database
+# Update the database tables. The API also does it when it starts
 docker run --rm \
   -e DATABASE_URL=postgres://user:pass@host:5432/db \
   ghcr.io/joaquinbejar/clmm-liquidity-provider/cli:latest \
   db init
 
-# Run analysis
+# Analyze a pool
 docker run --rm \
-  -e BIRDEYE_API_KEY=your_key \
   ghcr.io/joaquinbejar/clmm-liquidity-provider/cli:latest \
-  analyze --symbol-a SOL --symbol-b USDC --days 30
+  analyze --pool <POOL_ADDRESS> --days 30
 ```
+
+## Replicas
+
+Every API replica answers requests, but only one executes strategies and sends alerts:
+the one that holds a lock in PostgreSQL. If it stops, another one takes its place in a
+few seconds. `clmm_leader` in the metrics shows which one it is.
 
 ## Service Ports
 
 | Service | Internal Port | External Port |
 |---------|---------------|---------------|
-| PostgreSQL | 5432 | 5432 |
-| API Server | 8080 | 8080 |
-| Web Dashboard | 80 | 3000 |
+| Web dashboard and proxy of the API | 8080 | 3000 (`WEB_PORT`) |
+| API | 8080 | none |
+| PostgreSQL | 5432 | none |
 
 ## Health Checks
 
-All services include health checks:
-
 - **PostgreSQL**: `pg_isready`
-- **API**: `GET /api/v1/health`
+- **API**: `GET /api/v1/health/live`. `/api/v1/health/ready` answers 503 without the RPC or the database
 - **Web**: `GET /health`
+
+## Monitoring
+
+Prometheus, Grafana, Alertmanager and Loki, with ports only for this machine:
+
+```bash
+cd monitoring
+
+# One of the keys of API_KEYS. read_only is enough
+printf '%s' '<key>' > prometheus/api_key
+
+# Also set GRAFANA_ADMIN_PASSWORD in .env
+docker compose --env-file ../.env -f docker-compose.monitoring.yml up -d
+```
+
+Set a channel in `alertmanager/alertmanager.yml` to get the alerts. In Swarm, change
+`api` to `tasks.api` in `prometheus/prometheus.yml`.
 
 ## Resource Limits
 
@@ -131,9 +136,12 @@ Default resource limits (configurable in docker-compose.yml):
 
 - `postgres_data`: Persistent PostgreSQL data
 
+It is mounted in `/var/lib/postgresql`, as PostgreSQL 18 needs. Data of an older version
+is not converted: export it with `pg_dump` before updating, and import it later.
+
 ## Networks
 
-- `clmm-network`: Overlay network for service communication
+- `clmm-network`: an overlay network in Swarm, and a bridge in Compose
 
 ## Security Notes
 

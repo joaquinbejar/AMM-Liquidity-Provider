@@ -15,7 +15,7 @@ use axum::{
 };
 use clmm_lp_data::prelude::Database;
 use clmm_lp_execution::prelude::MonitorConfig;
-use clmm_lp_protocols::prelude::RpcConfig;
+use clmm_lp_protocols::prelude::{CommitmentLevel, RpcConfig};
 use rust_decimal::Decimal;
 use std::fmt;
 use std::net::SocketAddr;
@@ -98,6 +98,18 @@ impl ServerConfig {
             rpc_config.primary_url = url;
         }
         rpc_config.fallback_urls = parse_list(get("SOLANA_RPC_BACKUP_URLS"));
+        rpc_config.timeout = Duration::from_secs(parse_var(
+            &get,
+            "SOLANA_RPC_TIMEOUT_SECS",
+            rpc_config.timeout.as_secs(),
+        )?);
+        rpc_config.max_retries = parse_var(&get, "SOLANA_RPC_MAX_RETRIES", rpc_config.max_retries)?;
+        rpc_config.commitment = match get("SOLANA_COMMITMENT").as_deref() {
+            None | Some("confirmed") => CommitmentLevel::Confirmed,
+            Some("processed") => CommitmentLevel::Processed,
+            Some("finalized") => CommitmentLevel::Finalized,
+            Some(_) => anyhow::bail!("SOLANA_COMMITMENT has an invalid value"),
+        };
 
         let pool_size = parse_var(&get, "DATABASE_POOL_SIZE", 10)?;
         // The leader lock always takes one of them
@@ -493,6 +505,8 @@ mod tests {
             ("API_REQUIRE_AUTH", "no"),
             ("DRY_RUN", "0"),
             ("API_PORT", "http"),
+            ("SOLANA_COMMITMENT", "max"),
+            ("DATABASE_POOL_SIZE", "1"),
         ] {
             assert!(config(&[("API_KEYS", KEYS), (name, value)]).is_err());
         }

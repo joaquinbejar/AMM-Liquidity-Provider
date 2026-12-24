@@ -28,6 +28,8 @@ src/.DS_Store
 /scripts/
 /web/node_modules/
 /web/dist/
+/Docker/monitoring/prometheus/api_key
+/tests/load/k6/results/
 
 # TypeScript build info
 *.tsbuildinfo

@@ -4,7 +4,7 @@
 # Multi-stage build for optimized production image
 #
 # Build: docker build -f Docker/api.Dockerfile -t clmm-lp-api .
-# Run:   docker run -p 8080:8080 clmm-lp-api
+# Run:   docker run -p 8080:8080 -e API_KEYS=<key>:execute clmm-lp-api
 # =============================================================================
 
 # -----------------------------------------------------------------------------
@@ -54,8 +54,8 @@ ENV API_PORT=8080
 EXPOSE 8080
 
 # Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
-    CMD curl -f http://localhost:8080/api/v1/health || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD curl -f http://127.0.0.1:8080/api/v1/health/live || exit 1
 
 # Run the binary
 ENTRYPOINT ["/app/clmm-lp-api"]
