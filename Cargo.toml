@@ -42,10 +42,10 @@ tracing-subscriber = "0.3"
 uuid = { version = "1.26", features = ["v4", "serde"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "bigdecimal", "rust_decimal", "json"] }
-solana-client = "4.2"
+# Keep on the 4.4 line: 4.5 moved to solana-transaction 6, which does not match
+# the solana-transaction 5 types re-exported by solana-sdk 5.
+solana-client = "~4.4.1"
 solana-sdk = "5.0"
-solana-program = "4.0"
-spl-token = "9.0"
 axum = "0.8"
 rust_decimal = "1.43"
 u256 = "0.1"
