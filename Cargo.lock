@@ -1117,6 +1117,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rust_decimal",
  "rust_decimal_macros",
+ "rustls",
  "serde",
  "serde_json",
  "solana-client 4.4.2",

@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
+use uuid::Uuid;
 
 const URL: &str = "http://127.0.0.1:8899";
 const POOL: Pubkey = Pubkey::from_str_const("Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE");
@@ -98,7 +99,9 @@ impl Setup {
 
     async fn execute(&self, request: OperationRequest) -> Result<Operation> {
         let operator = self.operator(10, self.sol_price);
-        let operation = operator.submit(&request, 50, "test".to_string()).await?;
+        let operation = operator
+            .submit(Uuid::new_v4(), &request, 50, "test".to_string())
+            .await?;
         let operation = operator.run(operation.id).await?;
         assert_eq!(operation.status, OperationStatus::Done, "{operation:?}");
         println!(
@@ -232,9 +235,19 @@ async fn operations_work_on_chain() -> Result<()> {
         follow_price: false,
     };
     let replica = setup.operator(1, setup.sol_price);
-    let operation = replica.submit(&rebalance, 50, "test".to_string()).await?;
+    let operation = replica
+        .submit(Uuid::new_v4(), &rebalance, 50, "test".to_string())
+        .await?;
     let duplicate = OperationRequest::Close { position };
-    assert!(replica.submit(&duplicate, 50, String::new()).await.is_err());
+    assert!(
+        replica
+            .submit(Uuid::new_v4(), &duplicate, 50, String::new())
+            .await
+            .is_err()
+    );
+    // A client that repeats the request gets the same operation
+    let repeated = replica.submit(operation.id, &rebalance, 50, String::new());
+    assert_eq!(repeated.await?, operation);
     let stopped = replica.run(operation.id).await?;
     assert_eq!(
         (stopped.status, stopped.step),
@@ -268,7 +281,9 @@ async fn operations_work_on_chain() -> Result<()> {
     // A process died after saving a transaction that was never included
     let close = OperationRequest::Close { position: moved };
     let operator = setup.operator(10, setup.sol_price);
-    let mut operation = operator.submit(&close, 50, "test".to_string()).await?;
+    let mut operation = operator
+        .submit(Uuid::new_v4(), &close, 50, "test".to_string())
+        .await?;
     operation.pending = Some(PendingTransaction {
         signature: Signature::from([9; 64]),
         last_valid_block_height: 0,

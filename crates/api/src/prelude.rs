@@ -13,19 +13,20 @@ pub use crate::error::{ApiError, ApiResult, ErrorResponse};
 
 // Models
 pub use crate::models::{
-    CircuitBreakerStatus, ComponentHealth, CreateStrategyRequest, HealthResponse,
-    ListPoolsResponse, ListPositionsResponse, ListStrategiesResponse, MessageResponse,
-    OpenPositionRequest, PnLResponse, PoolResponse, PoolStateResponse, PortfolioAnalyticsResponse,
-    PositionResponse, PositionStatus, RebalanceRequest, ServiceStatus, SimulationRequest,
-    SimulationResponse, StrategyParameters, StrategyPerformanceResponse, StrategyResponse,
-    StrategyType, SuccessResponse, TokenResponse,
+    ActionResponse, CircuitBreakerStatus, CloseAllResponse, CloseFailure, ComponentHealth,
+    CreateStrategyRequest, DecreaseRequest, HealthResponse, IncreaseRequest,
+    ListOperationsResponse, ListPoolsResponse, ListPositionsResponse, ListStrategiesResponse,
+    MessageResponse, OpenPositionRequest, OperationResponse, PnLResponse, PoolResponse,
+    PoolStateResponse, PortfolioAnalyticsResponse, PositionResponse, PositionStatus,
+    RebalanceRequest, ServiceStatus, SimulationRequest, SimulationResponse, StrategyParameters,
+    StrategyPerformanceResponse, StrategyResponse, StrategyType, SuccessResponse, TokenResponse,
 };
 
 // Server
 pub use crate::server::{ApiServer, DatabaseConfig, ServerConfig, shutdown_signal};
 
 // State
-pub use crate::state::{AlertUpdate, ApiConfig, AppState, PositionUpdate};
+pub use crate::state::{AlertUpdate, ApiConfig, AppState, ExecutionConfig, PositionUpdate};
 
 // Tracking
 pub use crate::tracking::TrackingConfig;

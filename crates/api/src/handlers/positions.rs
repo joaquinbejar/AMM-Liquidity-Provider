@@ -1,19 +1,111 @@
 //! Position handlers.
+//!
+//! Changes are operations: the request only starts them, and the replica that
+//! leads executes them. In dry run, their first transaction is only simulated.
 
-use crate::error::{ApiError, ApiResult};
+use crate::error::{ApiError, ApiResult, ErrorResponse};
 use crate::models::{
-    ListPositionsResponse, MessageResponse, OpenPositionRequest, PnLResponse, PositionResponse,
-    RebalanceRequest,
+    ActionResponse, CloseAllResponse, CloseFailure, DEFAULT_SLIPPAGE_BPS, DecreaseRequest,
+    IncreaseRequest, ListPositionsResponse, OpenPositionRequest, OperationResponse, PnLResponse,
+    PositionResponse, RebalanceRequest,
 };
-use crate::state::{AppState, PositionUpdate};
+use crate::state::AppState;
 use axum::{
     Json,
     extract::{Path, State},
+    http::StatusCode,
 };
-use clmm_lp_protocols::prelude::WhirlpoolReader;
+use clmm_lp_execution::prelude::{MonitoredPosition, Operation, OperationRequest};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use solana_sdk::pubkey::Pubkey;
-use std::str::FromStr;
-use tracing::info;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+type ActionResult = ApiResult<(StatusCode, Json<ActionResponse>)>;
+
+async fn find(state: &AppState, address: &str) -> ApiResult<MonitoredPosition> {
+    let address = parse_address(address)?;
+    state
+        .monitor
+        .get_position(&address)
+        .await
+        .ok_or_else(|| ApiError::not_found("Position not found"))
+}
+
+fn parse_address(address: &str) -> ApiResult<Pubkey> {
+    address
+        .parse()
+        .map_err(|_| ApiError::bad_request("Invalid address"))
+}
+
+/// Starts an operation, or simulates it in dry run.
+async fn execute(
+    state: &AppState,
+    owner: Option<Pubkey>,
+    id: Option<Uuid>,
+    request: &OperationRequest,
+    slippage_bps: u16,
+    reason: &str,
+) -> ApiResult<Option<Operation>> {
+    let owner = owner.ok_or_else(|| {
+        ApiError::Validation("the wallet of the operation is not known".to_string())
+    })?;
+    if state.dry_run {
+        let simulation = state.operator.check(&owner, request, slippage_bps).await?;
+        info!(
+            kind = request.kind(),
+            compute_units = simulation.compute_units,
+            "Operation simulated"
+        );
+        return Ok(None);
+    }
+    if state.operator.wallet() != Some(owner) {
+        return Err(ApiError::Validation(
+            "the position belongs to another wallet".to_string(),
+        ));
+    }
+    let operation = state
+        .operator
+        .submit(
+            id.unwrap_or_else(Uuid::new_v4),
+            request,
+            slippage_bps,
+            reason.to_string(),
+        )
+        .await?;
+    state.supervisor.wake();
+    Ok(Some(operation))
+}
+
+fn answer(request: &OperationRequest, operation: Option<&Operation>) -> ActionResult {
+    let kind = request.kind();
+    let (status, message) = match (operation, request) {
+        (Some(_), _) => (StatusCode::ACCEPTED, format!("Operation {kind} started")),
+        (None, OperationRequest::Rebalance { .. }) => (
+            StatusCode::OK,
+            "[DRY-RUN] The close would work. The next steps depend on it".to_string(),
+        ),
+        (None, _) => (StatusCode::OK, format!("[DRY-RUN] The {kind} would work")),
+    };
+    let response = ActionResponse {
+        message,
+        operation: operation.map(OperationResponse::from),
+    };
+    Ok((status, Json(response)))
+}
+
+async fn change(
+    state: &AppState,
+    position: &MonitoredPosition,
+    id: Option<Uuid>,
+    request: OperationRequest,
+    slippage_bps: u16,
+) -> ActionResult {
+    let owner = position.on_chain.owner;
+    let operation = execute(state, owner, id, &request, slippage_bps, "API").await?;
+    answer(&request, operation.as_ref())
+}
 
 /// List all positions.
 #[utoipa::path(
@@ -54,16 +146,7 @@ pub async fn get_position(
     State(state): State<AppState>,
     Path(address): Path<String>,
 ) -> ApiResult<Json<PositionResponse>> {
-    let pubkey = Pubkey::from_str(&address)
-        .map_err(|_| ApiError::bad_request("Invalid position address"))?;
-
-    let positions = state.monitor.get_positions().await;
-    let position = positions
-        .iter()
-        .find(|p| p.address == pubkey)
-        .ok_or_else(|| ApiError::not_found("Position not found"))?;
-
-    Ok(Json(PositionResponse::from(position)))
+    Ok(Json(PositionResponse::from(&find(&state, &address).await?)))
 }
 
 /// Open a new position.
@@ -73,58 +156,109 @@ pub async fn get_position(
     tag = "Positions",
     request_body = OpenPositionRequest,
     responses(
-        (status = 200, description = "Dry run result", body = MessageResponse),
-        (status = 400, description = "Invalid request"),
-        (status = 501, description = "Not implemented outside dry run")
+        (status = 200, description = "Dry run: it was simulated", body = ActionResponse),
+        (status = 202, description = "Operation started", body = ActionResponse),
+        (status = 422, description = "A limit or the simulation rejects it", body = ErrorResponse)
     )
 )]
 pub async fn open_position(
     State(state): State<AppState>,
-    Json(request): Json<OpenPositionRequest>,
-) -> ApiResult<Json<MessageResponse>> {
-    info!(
-        pool = %request.pool_address,
-        tick_lower = request.tick_lower,
-        tick_upper = request.tick_upper,
-        dry_run = state.dry_run,
-        "Opening position"
-    );
-
-    // Validate tick range
-    if request.tick_lower >= request.tick_upper {
-        return Err(ApiError::Validation(
-            "tick_lower must be less than tick_upper".to_string(),
-        ));
-    }
-
-    // Validate pool exists
-    let pool_reader = WhirlpoolReader::new(state.provider.clone());
-    let pool_state = pool_reader
-        .get_pool_state(&request.pool_address)
-        .await
-        .map_err(ApiError::from_chain)?;
-
-    // Validate tick spacing
-    let tick_spacing = pool_state.tick_spacing as i32;
-    if request.tick_lower % tick_spacing != 0 || request.tick_upper % tick_spacing != 0 {
-        return Err(ApiError::Validation(format!(
-            "Tick bounds must be multiples of tick spacing ({})",
-            tick_spacing
-        )));
-    }
-
-    if state.dry_run {
-        info!("Dry-run mode: would open position");
-        return Ok(Json(MessageResponse::new(format!(
-            "[DRY-RUN] Would open position in pool {} with range [{}, {}]",
-            request.pool_address, request.tick_lower, request.tick_upper
-        ))));
-    }
-
-    Err(ApiError::not_implemented("Opening positions on-chain"))
+    Json(body): Json<OpenPositionRequest>,
+) -> ActionResult {
+    let request = OperationRequest::Open {
+        pool: parse_address(&body.pool_address)?,
+        tick_lower: body.tick_lower,
+        tick_upper: body.tick_upper,
+        max_a: body.amount_a,
+        max_b: body.amount_b,
+    };
+    let owner = state
+        .operator
+        .wallet()
+        .or_else(|| state.monitor.wallets().first().copied());
+    let slippage = body.slippage_tolerance_bps;
+    let operation = execute(&state, owner, body.operation_id, &request, slippage, "API").await?;
+    answer(&request, operation.as_ref())
 }
 
-/// Close a position.
+/// Add liquidity to a position.
+#[utoipa::path(
+    post,
+    path = "/positions/{address}/increase",
+    tag = "Positions",
+    params(
+        ("address" = String, Path, description = "Position address")
+    ),
+    request_body = IncreaseRequest,
+    responses(
+        (status = 200, description = "Dry run: it was simulated", body = ActionResponse),
+        (status = 202, description = "Operation started", body = ActionResponse),
+        (status = 404, description = "Position not found", body = ErrorResponse),
+        (status = 409, description = "Another operation is changing the position",
+            body = ErrorResponse),
+        (status = 422, description = "A limit or the simulation rejects it", body = ErrorResponse)
+    )
+)]
+pub async fn increase_position(
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+    Json(body): Json<IncreaseRequest>,
+) -> ActionResult {
+    let position = find(&state, &address).await?;
+    let request = OperationRequest::Increase {
+        position: position.address,
+        max_a: body.amount_a,
+        max_b: body.amount_b,
+    };
+    let slippage = body.slippage_tolerance_bps;
+    change(&state, &position, body.operation_id, request, slippage).await
+}
+
+/// Remove part of the liquidity of a position.
+#[utoipa::path(
+    post,
+    path = "/positions/{address}/decrease",
+    tag = "Positions",
+    params(
+        ("address" = String, Path, description = "Position address")
+    ),
+    request_body = DecreaseRequest,
+    responses(
+        (status = 200, description = "Dry run: it was simulated", body = ActionResponse),
+        (status = 202, description = "Operation started", body = ActionResponse),
+        (status = 404, description = "Position not found", body = ErrorResponse),
+        (status = 409, description = "Another operation is changing the position",
+            body = ErrorResponse),
+        (status = 422, description = "A limit or the simulation rejects it", body = ErrorResponse)
+    )
+)]
+pub async fn decrease_position(
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+    Json(body): Json<DecreaseRequest>,
+) -> ActionResult {
+    let position = find(&state, &address).await?;
+    let request = OperationRequest::Decrease {
+        position: position.address,
+        liquidity: share(position.on_chain.liquidity, body.liquidity_pct)?,
+    };
+    let slippage = body.slippage_tolerance_bps;
+    change(&state, &position, None, request, slippage).await
+}
+
+/// Calculates a percentage of the liquidity.
+fn share(liquidity: u128, percent: Decimal) -> ApiResult<u128> {
+    if percent <= Decimal::ZERO || percent > Decimal::ONE_HUNDRED {
+        return Err(ApiError::Validation(
+            "liquidity_pct must be more than 0 and at most 100".to_string(),
+        ));
+    }
+    // In millionths, that is exact for 100%
+    let millionths = (percent * Decimal::from(10_000)).to_u128().unwrap_or(0);
+    Ok(liquidity / 1_000_000 * millionths + liquidity % 1_000_000 * millionths / 1_000_000)
+}
+
+/// Withdraw everything and close a position.
 #[utoipa::path(
     delete,
     path = "/positions/{address}",
@@ -133,51 +267,104 @@ pub async fn open_position(
         ("address" = String, Path, description = "Position address")
     ),
     responses(
-        (status = 200, description = "Position closed", body = MessageResponse),
-        (status = 404, description = "Position not found"),
-        (status = 501, description = "Not implemented outside dry run")
+        (status = 200, description = "Dry run: it was simulated", body = ActionResponse),
+        (status = 202, description = "Operation started", body = ActionResponse),
+        (status = 404, description = "Position not found", body = ErrorResponse),
+        (status = 409, description = "Another operation is changing the position",
+            body = ErrorResponse),
+        (status = 422, description = "A limit or the simulation rejects it", body = ErrorResponse)
     )
 )]
 pub async fn close_position(
     State(state): State<AppState>,
     Path(address): Path<String>,
-) -> ApiResult<Json<MessageResponse>> {
-    let pubkey = Pubkey::from_str(&address)
-        .map_err(|_| ApiError::bad_request("Invalid position address"))?;
-
-    info!(position = %address, dry_run = state.dry_run, "Closing position");
-
-    // Verify position exists
-    let positions = state.monitor.get_positions().await;
-    let position = positions
-        .iter()
-        .find(|p| p.address == pubkey)
-        .ok_or_else(|| ApiError::not_found("Position not found"))?;
-
-    if state.dry_run {
-        info!("Dry-run mode: would close position");
-
-        // Broadcast simulated update
-        state.broadcast_position_update(PositionUpdate {
-            update_type: "close_simulated".to_string(),
-            position_address: address.clone(),
-            timestamp: chrono::Utc::now(),
-            data: serde_json::json!({
-                "liquidity": position.on_chain.liquidity.to_string(),
-                "dry_run": true
-            }),
-        });
-
-        return Ok(Json(MessageResponse::new(format!(
-            "[DRY-RUN] Would close position {} with liquidity {}",
-            address, position.on_chain.liquidity
-        ))));
-    }
-
-    Err(ApiError::not_implemented("Closing positions on-chain"))
+) -> ActionResult {
+    let position = find(&state, &address).await?;
+    let request = OperationRequest::Close {
+        position: position.address,
+    };
+    change(&state, &position, None, request, DEFAULT_SLIPPAGE_BPS).await
 }
 
-/// Collect fees from a position.
+/// Stop every strategy, and close every position of the wallet.
+///
+/// It uses the maximum slippage. A position with another operation running is
+/// reported as failed: repeat the request when it ends.
+#[utoipa::path(
+    post,
+    path = "/positions/close-all",
+    tag = "Positions",
+    responses(
+        (status = 200, description = "Dry run: it was simulated", body = CloseAllResponse),
+        (status = 202, description = "Operations started", body = CloseAllResponse),
+        (status = 503, description = "Database not available", body = ErrorResponse)
+    )
+)]
+pub async fn close_all_positions(
+    State(state): State<AppState>,
+) -> ApiResult<(StatusCode, Json<CloseAllResponse>)> {
+    // It must finish even if the client leaves, or the request takes too long
+    tokio::spawn(close_all(state))
+        .await
+        .map_err(|_| ApiError::internal("The request was interrupted"))?
+}
+
+async fn close_all(state: AppState) -> ApiResult<(StatusCode, Json<CloseAllResponse>)> {
+    warn!(dry_run = state.dry_run, "Closing every position");
+    let mut stopped = 0;
+    if !state.dry_run {
+        for strategy in state.strategies.list().await? {
+            if strategy.running && state.strategies.set_running(strategy.id, false).await? {
+                stopped += 1;
+            }
+        }
+        state.supervisor.wake();
+    }
+
+    let slippage = state.operator.limits().max_slippage_bps;
+    let wallet = state.operator.wallet();
+    let mut positions = state.monitor.get_positions().await;
+    positions.retain(|p| state.dry_run || p.on_chain.owner == wallet);
+
+    let (mut operations, mut failed) = (Vec::new(), Vec::new());
+    let total = positions.len();
+    // One by one: this is the worst moment to reach the rate limit of the RPC
+    for position in positions {
+        let request = OperationRequest::Close {
+            position: position.address,
+        };
+        let owner = position.on_chain.owner;
+        match execute(&state, owner, None, &request, slippage, "close all").await {
+            Ok(operation) => operations.extend(operation.as_ref().map(OperationResponse::from)),
+            Err(e) => failed.push(CloseFailure {
+                position_address: position.address.to_string(),
+                error: e.to_string(),
+            }),
+        }
+    }
+
+    let (status, message) = if state.dry_run {
+        let works = total - failed.len();
+        let message = format!("[DRY-RUN] {works} of {total} positions would be closed");
+        (StatusCode::OK, message)
+    } else {
+        let message = format!(
+            "Closing {} of {total} positions. {stopped} strategies stopped",
+            operations.len()
+        );
+        (StatusCode::ACCEPTED, message)
+    };
+    Ok((
+        status,
+        Json(CloseAllResponse {
+            message,
+            operations,
+            failed,
+        }),
+    ))
+}
+
+/// Collect the fees and rewards of a position.
 #[utoipa::path(
     post,
     path = "/positions/{address}/collect",
@@ -186,52 +373,27 @@ pub async fn close_position(
         ("address" = String, Path, description = "Position address")
     ),
     responses(
-        (status = 200, description = "Fees collected", body = MessageResponse),
-        (status = 404, description = "Position not found"),
-        (status = 501, description = "Not implemented outside dry run")
+        (status = 200, description = "Dry run: it was simulated", body = ActionResponse),
+        (status = 202, description = "Operation started", body = ActionResponse),
+        (status = 404, description = "Position not found", body = ErrorResponse),
+        (status = 409, description = "Another operation is changing the position",
+            body = ErrorResponse),
+        (status = 422, description = "A limit or the simulation rejects it", body = ErrorResponse)
     )
 )]
 pub async fn collect_fees(
     State(state): State<AppState>,
     Path(address): Path<String>,
-) -> ApiResult<Json<MessageResponse>> {
-    let pubkey = Pubkey::from_str(&address)
-        .map_err(|_| ApiError::bad_request("Invalid position address"))?;
-
-    info!(position = %address, dry_run = state.dry_run, "Collecting fees");
-
-    // Verify position exists
-    let positions = state.monitor.get_positions().await;
-    let position = positions
-        .iter()
-        .find(|p| p.address == pubkey)
-        .ok_or_else(|| ApiError::not_found("Position not found"))?;
-
-    if state.dry_run {
-        info!("Dry-run mode: would collect fees");
-
-        // Broadcast simulated update
-        state.broadcast_position_update(PositionUpdate {
-            update_type: "fees_collected_simulated".to_string(),
-            position_address: address.clone(),
-            timestamp: chrono::Utc::now(),
-            data: serde_json::json!({
-                "fees_a": position.pnl.pending_fees_a,
-                "fees_b": position.pnl.pending_fees_b,
-                "dry_run": true
-            }),
-        });
-
-        return Ok(Json(MessageResponse::new(format!(
-            "[DRY-RUN] Would collect fees from position {}: {} token A, {} token B",
-            address, position.pnl.pending_fees_a, position.pnl.pending_fees_b
-        ))));
-    }
-
-    Err(ApiError::not_implemented("Collecting fees on-chain"))
+) -> ActionResult {
+    let position = find(&state, &address).await?;
+    let request = OperationRequest::Collect {
+        position: position.address,
+    };
+    change(&state, &position, None, request, DEFAULT_SLIPPAGE_BPS).await
 }
 
-/// Rebalance a position.
+/// Move a position to another range: it closes it, swaps what is needed, and opens
+/// a new one.
 #[utoipa::path(
     post,
     path = "/positions/{address}/rebalance",
@@ -241,83 +403,29 @@ pub async fn collect_fees(
     ),
     request_body = RebalanceRequest,
     responses(
-        (status = 200, description = "Position rebalanced", body = MessageResponse),
-        (status = 404, description = "Position not found"),
-        (status = 501, description = "Not implemented outside dry run")
+        (status = 200, description = "Dry run: it was simulated", body = ActionResponse),
+        (status = 202, description = "Operation started", body = ActionResponse),
+        (status = 404, description = "Position not found", body = ErrorResponse),
+        (status = 409, description = "Another operation is changing the position",
+            body = ErrorResponse),
+        (status = 422, description = "A limit or the simulation rejects it", body = ErrorResponse)
     )
 )]
 pub async fn rebalance_position(
     State(state): State<AppState>,
     Path(address): Path<String>,
-    Json(request): Json<RebalanceRequest>,
-) -> ApiResult<Json<MessageResponse>> {
-    let pubkey = Pubkey::from_str(&address)
-        .map_err(|_| ApiError::bad_request("Invalid position address"))?;
-
-    info!(
-        position = %address,
-        new_tick_lower = request.new_tick_lower,
-        new_tick_upper = request.new_tick_upper,
-        dry_run = state.dry_run,
-        "Rebalancing position"
-    );
-
-    // Validate tick range
-    if request.new_tick_lower >= request.new_tick_upper {
-        return Err(ApiError::Validation(
-            "new_tick_lower must be less than new_tick_upper".to_string(),
-        ));
-    }
-
-    // Verify position exists
-    let positions = state.monitor.get_positions().await;
-    let position = positions
-        .iter()
-        .find(|p| p.address == pubkey)
-        .ok_or_else(|| ApiError::not_found("Position not found"))?;
-
-    // Fetch pool state for validation
-    let pool_reader = WhirlpoolReader::new(state.provider.clone());
-    let pool_state = pool_reader
-        .get_pool_state(&position.pool.to_string())
-        .await
-        .map_err(ApiError::from_chain)?;
-
-    // Validate tick spacing
-    let tick_spacing = pool_state.tick_spacing as i32;
-    if request.new_tick_lower % tick_spacing != 0 || request.new_tick_upper % tick_spacing != 0 {
-        return Err(ApiError::Validation(format!(
-            "Tick bounds must be multiples of tick spacing ({})",
-            tick_spacing
-        )));
-    }
-
-    if state.dry_run {
-        info!("Dry-run mode: would rebalance position");
-
-        // Broadcast simulated update
-        state.broadcast_position_update(PositionUpdate {
-            update_type: "rebalance_simulated".to_string(),
-            position_address: address.clone(),
-            timestamp: chrono::Utc::now(),
-            data: serde_json::json!({
-                "old_range": [position.on_chain.tick_lower, position.on_chain.tick_upper],
-                "new_range": [request.new_tick_lower, request.new_tick_upper],
-                "dry_run": true
-            }),
-        });
-
-        return Ok(Json(MessageResponse::new(format!(
-            "[DRY-RUN] Would rebalance position {} from [{}, {}] to [{}, {}]",
-            address,
-            position.on_chain.tick_lower,
-            position.on_chain.tick_upper,
-            request.new_tick_lower,
-            request.new_tick_upper
-        ))));
-    }
-
-    Err(ApiError::not_implemented("Rebalancing on-chain"))
+    Json(body): Json<RebalanceRequest>,
+) -> ActionResult {
+    let position = find(&state, &address).await?;
+    let request = OperationRequest::Rebalance {
+        position: position.address,
+        tick_lower: body.new_tick_lower,
+        tick_upper: body.new_tick_upper,
+        // The user chose exactly this range
+        follow_price: false,
+    };
+    let slippage = body.slippage_tolerance_bps;
+    change(&state, &position, None, request, slippage).await
 }
 
 /// Get position PnL details.
@@ -338,16 +446,24 @@ pub async fn get_position_pnl(
     State(state): State<AppState>,
     Path(address): Path<String>,
 ) -> ApiResult<Json<PnLResponse>> {
-    let pubkey = Pubkey::from_str(&address)
-        .map_err(|_| ApiError::bad_request("Invalid position address"))?;
-
-    let positions = state.monitor.get_positions().await;
-    let position = positions
-        .iter()
-        .find(|p| p.address == pubkey)
-        .ok_or_else(|| ApiError::not_found("Position not found"))?;
-
-    PnLResponse::from_pnl(&position.pnl)
+    PnLResponse::from_pnl(&find(&state, &address).await?.pnl)
         .map(Json)
         .ok_or_else(|| ApiError::ServiceUnavailable("Position has no prices yet".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_share_of_the_liquidity_is_exact() {
+        let percent = |value: &str| value.parse::<Decimal>().unwrap();
+
+        assert_eq!(share(u128::MAX, percent("100")).unwrap(), u128::MAX);
+        assert_eq!(share(1_001, percent("50")).unwrap(), 500);
+        assert_eq!(share(1_000_000, percent("12.5")).unwrap(), 125_000);
+        for wrong in ["0", "-1", "100.01"] {
+            assert!(share(1, percent(wrong)).is_err());
+        }
+    }
 }

@@ -131,6 +131,19 @@ pub async fn render(state: &AppState) -> String {
         "Strategies running in this replica",
         state.supervisor.running().await,
     );
+    // Without the database there is no value, instead of a wrong one
+    if let Ok(running) = state.operator.store().running().await {
+        out.gauge(
+            "clmm_operations_running",
+            "Operations not finished, in any replica",
+            running.len(),
+        );
+    }
+    let name = "clmm_operations_total";
+    out.header(name, "counter", "Operations finished in this replica");
+    for ((kind, status), count) in state.operation_metrics.finished() {
+        out.value(name, &format!("kind=\"{kind}\",status=\"{status}\""), count);
+    }
     let breaker = state.circuit_breaker.state().await;
     out.gauge(
         "clmm_circuit_breaker_open",

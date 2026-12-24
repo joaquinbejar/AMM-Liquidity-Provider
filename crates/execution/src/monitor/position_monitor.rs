@@ -503,11 +503,16 @@ impl PositionMonitor {
 
         let alerts = self.rules.lock().await.evaluate(&context);
         for alert in alerts {
-            if self.is_leader() {
-                self.notifiers.notify_all(&alert).await;
-            }
-            self.emit(MonitorEvent::Alert(Box::new(alert)));
+            self.notify(alert).await;
         }
+    }
+
+    /// Sends an alert to every channel.
+    pub async fn notify(&self, alert: Alert) {
+        if self.is_leader() {
+            self.notifiers.notify_all(&alert).await;
+        }
+        self.emit(MonitorEvent::Alert(Box::new(alert)));
     }
 
     fn emit(&self, event: MonitorEvent) {

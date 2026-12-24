@@ -179,7 +179,9 @@ pub async fn start_strategy(
     Path(id): Path<String>,
 ) -> ApiResult<Json<MessageResponse>> {
     let strategy = set_running(&state, &id, true).await?;
-    let config = strategy.settings.executor_config(state.dry_run);
+    let config = strategy
+        .settings
+        .executor_config(state.dry_run, &state.config.execution);
 
     Ok(Json(MessageResponse::new(format!(
         "Strategy started (dry_run={}, auto_execute={})",
@@ -243,13 +245,11 @@ pub async fn get_strategy_performance(
     positions.retain(|p| p.pool.to_string() == pool);
     let total = positions.len();
 
-    let (mut rebalance_count, mut total_tx_costs_lamports) = (0, 0);
-    for position in &positions {
-        if let Some(summary) = state.lifecycle.get_summary(&position.address).await {
-            rebalance_count += summary.rebalance_count;
-            total_tx_costs_lamports += summary.total_tx_costs_lamports;
-        }
-    }
+    let address = pool
+        .parse()
+        .map_err(|_| ApiError::internal("The strategy has an invalid pool"))?;
+    let totals = state.operator.store().totals(&address).await;
+    let (rebalance_count, total_tx_costs_lamports) = totals.map_err(ApiError::from_store)?;
 
     positions.retain(|p| p.pnl.valued_at.is_some());
     let sum = |value: fn(&clmm_lp_execution::prelude::PositionPnL) -> Decimal| {

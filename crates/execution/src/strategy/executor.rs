@@ -4,7 +4,7 @@ use super::{
     Decision, DecisionConfig, DecisionContext, DecisionEngine, FeeGrowth, PaybackCheck,
     RebalancePrices,
 };
-use crate::emergency::CircuitBreaker;
+use crate::emergency::{CircuitBreaker, CircuitState};
 use crate::monitor::{MonitoredPosition, PositionMonitor};
 use crate::operations::{OperationRequest, OperationStatus, Operator};
 use anyhow::{Context, bail};
@@ -17,6 +17,7 @@ use std::time::Duration;
 use tokio::sync::{Mutex, watch};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{debug, error, info, warn};
+use uuid::Uuid;
 
 /// Configuration for strategy execution.
 #[derive(Debug, Clone)]
@@ -56,8 +57,10 @@ pub struct StrategyExecutor {
     decision_engine: DecisionEngine,
     /// Executes the decisions.
     operator: Arc<Operator>,
-    /// Circuit breaker.
+    /// Opens when the evaluations fail.
     circuit_breaker: Arc<CircuitBreaker>,
+    /// Open when the data of the monitor is old.
+    monitor_breaker: Option<Arc<CircuitBreaker>>,
     /// Fees of each pool.
     growth: Mutex<HashMap<Pubkey, FeeGrowth>>,
     /// Configuration.
@@ -86,6 +89,7 @@ impl StrategyExecutor {
             decision_engine: DecisionEngine::default(),
             operator,
             circuit_breaker: Arc::new(CircuitBreaker::default()),
+            monitor_breaker: None,
             growth: Mutex::default(),
             config,
             pool: None,
@@ -103,6 +107,11 @@ impl StrategyExecutor {
     /// Sets the decision engine configuration.
     pub fn set_decision_config(&mut self, config: DecisionConfig) {
         self.decision_engine.set_config(config);
+    }
+
+    /// Takes no decisions while the breaker of the monitor is open.
+    pub fn set_monitor_breaker(&mut self, breaker: Arc<CircuitBreaker>) {
+        self.monitor_breaker = Some(breaker);
     }
 
     /// Gets the circuit breaker.
@@ -135,6 +144,13 @@ impl StrategyExecutor {
             // Check circuit breaker
             if !self.circuit_breaker.is_allowed().await {
                 warn!("Circuit breaker open, skipping evaluation");
+                continue;
+            }
+
+            if let Some(breaker) = &self.monitor_breaker
+                && breaker.state().await == CircuitState::Open
+            {
+                warn!("The positions are not up to date, skipping evaluation");
                 continue;
             }
 
@@ -345,7 +361,10 @@ impl StrategyExecutor {
             return Ok(());
         }
         let reason = format!("strategy: {}", decision.description());
-        let operation = self.operator.submit(request, slippage, reason).await?;
+        let operation = self
+            .operator
+            .submit(Uuid::new_v4(), request, slippage, reason)
+            .await?;
         let operation = self.operator.run(operation.id).await?;
         self.monitor.wake();
 

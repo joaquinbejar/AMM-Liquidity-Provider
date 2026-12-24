@@ -15,7 +15,7 @@ pub use crate::rpc::{
 };
 
 // Orca
-pub use crate::orca::account::AccountError;
+pub use crate::orca::account::{AccountError, describe_error};
 pub use crate::orca::actions::{Action, OpenAction, SwapAction, WhirlpoolActions};
 pub use crate::orca::pool_reader::{
     WhirlpoolReader, WhirlpoolState, calculate_tick_range, price_to_tick, tick_to_price,

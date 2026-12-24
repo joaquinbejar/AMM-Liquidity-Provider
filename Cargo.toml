@@ -68,3 +68,4 @@ rand_distr = "0.6"
 rust_decimal_macros = "1.40"
 prettytable-rs = "0.10"
 futures = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

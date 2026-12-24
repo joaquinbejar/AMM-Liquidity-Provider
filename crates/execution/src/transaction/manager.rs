@@ -4,7 +4,7 @@ use crate::error::ExecutionError;
 use crate::operations::as_string;
 use crate::wallet::Wallet;
 use anyhow::Context;
-use clmm_lp_protocols::prelude::{Action, RpcProvider, TransactionEffects};
+use clmm_lp_protocols::prelude::{Action, RpcProvider, TransactionEffects, describe_error};
 use serde::{Deserialize, Serialize};
 use solana_sdk::instruction::Instruction;
 use solana_sdk::message::Message;
@@ -140,6 +140,7 @@ impl TransactionManager {
         let result = self.provider.simulate_transaction(&transaction).await?;
 
         if let Some(error) = result.err {
+            let error = describe_error(&error.into());
             // The programs explain the error in their logs
             let logs = result.logs.unwrap_or_default();
             let reason = logs
@@ -148,7 +149,7 @@ impl TransactionManager {
                 .find(|line| line.contains("Error") || line.contains("insufficient"));
             return Err(ExecutionError::Rejected(match reason {
                 Some(reason) => format!("{error}: {reason}"),
-                None => error.to_string(),
+                None => error,
             }));
         }
         Ok(Simulation {

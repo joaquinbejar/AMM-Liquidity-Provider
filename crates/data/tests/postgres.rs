@@ -57,7 +57,7 @@ async fn migrations_run_once_and_on_old_databases() {
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(applied, 3);
+    assert_eq!(applied, 4);
 }
 
 #[tokio::test]
@@ -119,6 +119,57 @@ async fn only_one_leader_at_a_time() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(next.is_some());
+}
+
+fn operation(position: Option<&str>) -> OperationRecord {
+    OperationRecord {
+        id: Uuid::new_v4(),
+        kind: "rebalance".to_string(),
+        status: "running".to_string(),
+        pool_address: "pool".to_string(),
+        position_address: position.map(String::from),
+        new_position_address: None,
+        fee_lamports: 0,
+        version: 0,
+        state: serde_json::json!({"step": "close"}),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    }
+}
+
+#[tokio::test]
+async fn operations_have_one_writer() {
+    let Some(db) = database().await else { return };
+    db.migrate().await.unwrap();
+    let repository = db.operations();
+    let mut record = operation(Some("old"));
+
+    assert!(repository.insert(&record).await.unwrap());
+    assert!(!repository.insert(&record).await.unwrap());
+    assert!(!repository.insert(&operation(Some("old"))).await.unwrap());
+    // New positions have no address yet
+    assert!(repository.insert(&operation(None)).await.unwrap());
+    assert!(repository.insert(&operation(None)).await.unwrap());
+    assert_eq!(repository.find_running().await.unwrap().len(), 3);
+
+    record.version = 1;
+    record.status = "done".to_string();
+    record.new_position_address = Some("new".to_string());
+    record.fee_lamports = 15_000;
+    record.state = serde_json::json!({"step": "finished"});
+    assert!(repository.update(&record).await.unwrap());
+    assert!(!repository.update(&record).await.unwrap());
+
+    assert_eq!(
+        repository.find(record.id).await.unwrap(),
+        Some(record.state)
+    );
+    assert!(repository.rebalanced_at("new").await.unwrap().is_some());
+    assert!(repository.rebalanced_at("old").await.unwrap().is_none());
+    assert_eq!(repository.totals("pool").await.unwrap(), (1, 15_000));
+    assert_eq!(repository.totals("other").await.unwrap(), (0, 0));
+    assert_eq!(repository.find_recent(2).await.unwrap().len(), 2);
+    assert!(repository.insert(&operation(Some("old"))).await.unwrap());
 }
 
 #[tokio::test]

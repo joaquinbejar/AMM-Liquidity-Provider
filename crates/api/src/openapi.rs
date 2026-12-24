@@ -4,10 +4,12 @@
 
 use crate::handlers;
 use crate::models::{
-    CreateStrategyRequest, HealthResponse, ListPoolsResponse, ListPositionsResponse,
-    ListStrategiesResponse, MessageResponse, OpenPositionRequest, PnLResponse, PoolResponse,
-    PoolStateResponse, PortfolioAnalyticsResponse, PositionResponse, RebalanceRequest,
-    SimulationRequest, SimulationResponse, StrategyPerformanceResponse, StrategyResponse,
+    ActionResponse, CloseAllResponse, CreateStrategyRequest, DecreaseRequest, HealthResponse,
+    IncreaseRequest, ListOperationsResponse, ListPoolsResponse, ListPositionsResponse,
+    ListStrategiesResponse, MessageResponse, OpenPositionRequest, OperationResponse, PnLResponse,
+    PoolResponse, PoolStateResponse, PortfolioAnalyticsResponse, PositionResponse,
+    RebalanceRequest, SimulationRequest, SimulationResponse, StrategyPerformanceResponse,
+    StrategyResponse,
 };
 use utoipa::OpenApi;
 
@@ -35,6 +37,7 @@ use utoipa::OpenApi;
     tags(
         (name = "Health", description = "Health check and metrics endpoints"),
         (name = "Positions", description = "LP position management"),
+        (name = "Operations", description = "Changes of positions, and their state"),
         (name = "Strategies", description = "Automated strategy management"),
         (name = "Pools", description = "Pool information and state"),
         (name = "Analytics", description = "Portfolio analytics and simulations")
@@ -49,10 +52,16 @@ use utoipa::OpenApi;
         handlers::list_positions,
         handlers::get_position,
         handlers::open_position,
+        handlers::increase_position,
+        handlers::decrease_position,
         handlers::close_position,
+        handlers::close_all_positions,
         handlers::collect_fees,
         handlers::rebalance_position,
         handlers::get_position_pnl,
+        // Operation endpoints
+        handlers::list_operations,
+        handlers::get_operation,
         // Strategy endpoints
         handlers::list_strategies,
         handlers::get_strategy,
@@ -80,8 +89,15 @@ use utoipa::OpenApi;
             PositionResponse,
             PnLResponse,
             OpenPositionRequest,
+            IncreaseRequest,
+            DecreaseRequest,
             RebalanceRequest,
+            ActionResponse,
+            CloseAllResponse,
             MessageResponse,
+            // Operations
+            ListOperationsResponse,
+            OperationResponse,
             // Strategies
             ListStrategiesResponse,
             StrategyResponse,

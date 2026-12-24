@@ -11,7 +11,8 @@ use uuid::Uuid;
 /// Keeps the operations between restarts, and shares them between replicas.
 #[async_trait]
 pub trait OperationStore: Send + Sync {
-    /// Adds an operation. Returns `false` if its position has another one running.
+    /// Adds an operation. Returns `false` if its position has another one
+    /// running, or if it already exists.
     async fn create(&self, operation: &Operation) -> anyhow::Result<bool>;
     /// Saves the state of an operation. It must be durable when it returns. Returns
     /// `false`, without saving, if the stored version is not the previous one.
@@ -24,6 +25,9 @@ pub trait OperationStore: Send + Sync {
     async fn running(&self) -> anyhow::Result<Vec<Operation>>;
     /// Returns when a rebalance opened this position, if one did.
     async fn rebalanced_at(&self, position: &Pubkey) -> anyhow::Result<Option<DateTime<Utc>>>;
+    /// Returns the rebalances done in a pool, and the lamports paid by all of its
+    /// operations.
+    async fn totals(&self, pool: &Pubkey) -> anyhow::Result<(u32, u64)>;
 }
 
 /// Operations in memory: a restart forgets them.
@@ -40,10 +44,11 @@ impl OperationStore for MemoryOperationStore {
                 && position.is_some()
                 && other.request.position() == position
         });
-        if !busy {
-            operations.insert(operation.id, operation.clone());
+        if busy || operations.contains_key(&operation.id) {
+            return Ok(false);
         }
-        Ok(!busy)
+        operations.insert(operation.id, operation.clone());
+        Ok(true)
     }
 
     async fn save(&self, operation: &Operation) -> anyhow::Result<bool> {
@@ -94,6 +99,19 @@ impl OperationStore for MemoryOperationStore {
                     && matches!(o.request, OperationRequest::Rebalance { .. })
             })
             .map(|o| o.updated_at))
+    }
+
+    async fn totals(&self, pool: &Pubkey) -> anyhow::Result<(u32, u64)> {
+        let operations = self.0.read().await;
+        let of_pool = operations.values().filter(|o| o.pool == *pool);
+        Ok(of_pool.fold((0, 0), |(rebalances, lamports), o| {
+            let rebalanced = o.status == OperationStatus::Done
+                && matches!(o.request, OperationRequest::Rebalance { .. });
+            (
+                rebalances + u32::from(rebalanced),
+                lamports + o.fee_lamports,
+            )
+        }))
     }
 }
 

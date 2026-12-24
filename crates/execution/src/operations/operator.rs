@@ -27,6 +27,9 @@ const FIRST_ATTEMPTS: u32 = 3;
 /// Attempts of a step when the previous ones are done: about ten minutes.
 const LATER_ATTEMPTS: u32 = 8;
 
+/// Orca has no prices beyond this tick.
+const MAX_TICK: i32 = 443_636;
+
 /// Limits of every operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationLimits {
@@ -180,24 +183,32 @@ impl Operator {
     }
 
     /// Saves an operation, after the same checks as [`Self::check`]. Nothing is
-    /// sent until [`Self::run`].
+    /// sent until [`Self::run`]. If there is already an operation with the same
+    /// identifier, it is returned instead.
     ///
     /// # Errors
     /// Returns an error if the operation cannot start.
     pub async fn submit(
         &self,
+        id: Uuid,
         request: &OperationRequest,
         slippage_bps: u16,
         reason: String,
     ) -> Result<Operation, ExecutionError> {
         let owner = self.signer()?.pubkey();
-        let operation = self.validate(&owner, request, slippage_bps, reason).await?;
+        if let Some(existing) = self.store.get(id).await? {
+            return Ok(existing);
+        }
+        let mut operation = self.validate(&owner, request, slippage_bps, reason).await?;
+        operation.id = id;
         self.simulate_first(&owner, operation.clone()).await?;
 
         if !self.store.create(&operation).await? {
-            return Err(ExecutionError::NotAllowed(
-                "another operation of this position is running".to_string(),
-            ));
+            // The client can repeat a request that seemed to fail
+            return match self.store.get(operation.id).await? {
+                Some(existing) => Ok(existing),
+                None => Err(ExecutionError::Busy),
+            };
         }
         info!(operation = %operation.id, kind = request.kind(), reason = operation.reason, "Operation created");
         self.notify(&operation);
@@ -469,10 +480,20 @@ impl Operator {
                 let position = request
                     .position()
                     .context("The operation has no position")?;
-                self.position(&position).await?.pool
+                let on_chain = self.position(&position).await?;
+                if let OperationRequest::Decrease { liquidity, .. } = request
+                    && !(1..=on_chain.liquidity).contains(liquidity)
+                {
+                    return Err(ExecutionError::NotAllowed(format!(
+                        "the position has a liquidity of {}",
+                        on_chain.liquidity
+                    )));
+                }
+                on_chain.pool
             }
         };
         let pool = self.pool(&address).await?;
+        check_range(request, pool.tick_spacing)?;
 
         // Taking tokens out is always allowed
         let deposit = match request {
@@ -636,6 +657,36 @@ impl Operator {
     }
 }
 
+/// Checks the range of a new position.
+fn check_range(request: &OperationRequest, spacing: u16) -> Result<(), ExecutionError> {
+    let (OperationRequest::Open {
+        tick_lower,
+        tick_upper,
+        ..
+    }
+    | OperationRequest::Rebalance {
+        tick_lower,
+        tick_upper,
+        ..
+    }) = request
+    else {
+        return Ok(());
+    };
+    let spacing = i32::from(spacing.max(1));
+    if tick_lower % spacing != 0 || tick_upper % spacing != 0 {
+        return Err(ExecutionError::NotAllowed(format!(
+            "the ticks must be multiples of {spacing}"
+        )));
+    }
+    if tick_lower >= tick_upper || *tick_lower < -MAX_TICK || *tick_upper > MAX_TICK {
+        return Err(ExecutionError::NotAllowed(
+            "the lower tick must be below the upper one, and both in the limits of Orca"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Prices of the tokens of a pool.
 struct Market {
     price_a: Decimal,
@@ -689,6 +740,25 @@ mod tests {
         assert_eq!(follow(20, (-100, 100), 8), (-100, 100));
         assert_eq!(follow(90, (-100, 100), 8), (-12, 188));
         assert_eq!(follow(-90, (-100, 100), 8), (-188, 12));
+    }
+
+    #[test]
+    fn wrong_ranges_are_not_allowed() {
+        let check = |tick_lower, tick_upper| {
+            let request = OperationRequest::Open {
+                pool: Pubkey::default(),
+                tick_lower,
+                tick_upper,
+                max_a: 1,
+                max_b: 1,
+            };
+            check_range(&request, 4).is_ok()
+        };
+
+        assert!(check(-8, 8));
+        for (lower, upper) in [(8, 8), (8, -8), (-7, 8), (-8, 9), (-8, 443_640)] {
+            assert!(!check(lower, upper), "{lower} {upper}");
+        }
     }
 
     #[test]

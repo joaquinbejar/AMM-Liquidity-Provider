@@ -47,6 +47,9 @@ impl AccountListener {
         mut accounts: watch::Receiver<BTreeSet<Pubkey>>,
         updates: mpsc::Sender<AccountUpdate>,
     ) {
+        // It panics if the dependencies bring several providers and none was chosen
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
         let mut delay = Duration::from_secs(1);
         while !updates.is_closed() && accounts.has_changed().is_ok() {
             let addresses = accounts.borrow_and_update().clone();
