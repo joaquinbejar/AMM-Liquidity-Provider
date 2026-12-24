@@ -1,12 +1,8 @@
-//! State synchronization with on-chain data.
+//! Real-time updates of accounts.
 //!
-//! Provides real-time synchronization via:
-//! - WebSocket account subscriptions
-//! - Slot tracking
-//! - State reconciliation
+//! They only bring forward the next read of the monitor: polling is what keeps the
+//! state right if an update is lost.
 
 mod account_listener;
-mod reconciler;
 
 pub use account_listener::*;
-pub use reconciler::*;

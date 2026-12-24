@@ -1,11 +1,11 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useParams, Link } from 'react-router'
-import { ArrowLeft, RefreshCw, X, DollarSign } from 'lucide-react'
+import { ArrowLeft, DollarSign, Minus, Plus, RefreshCw, X } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { ConfirmButton } from '@/components/ui/confirm-button'
-import { RebalanceForm } from '@/components/PositionForms'
+import { DecreaseForm, IncreaseForm, RebalanceForm } from '@/components/PositionForms'
 import { QueryMessage } from '@/components/QueryMessage'
 import { useAction } from '@/hooks/use-action'
 import { getPosition, closePosition, collectFees } from '@/lib/api'
@@ -13,7 +13,8 @@ import { formatUSD, formatPercent, shortenAddress, formatDate } from '@/lib/util
 
 export default function PositionDetail() {
   const { address = '' } = useParams<{ address: string }>()
-  const [rebalancing, setRebalancing] = useState(false)
+  const [form, setForm] = useState<'increase' | 'decrease' | 'rebalance'>()
+  const closeForm = () => setForm(undefined)
 
   const { data: position, error } = useQuery({
     queryKey: ['position', address],
@@ -21,7 +22,7 @@ export default function PositionDetail() {
     refetchInterval: 30000,
   })
 
-  const refresh = ['position', 'positions', 'portfolio-analytics']
+  const refresh = ['position', 'positions', 'portfolio-analytics', 'operations']
   const close = useAction(closePosition, { refresh })
   const collect = useAction(collectFees, { refresh })
 
@@ -134,7 +135,15 @@ export default function PositionDetail() {
             <DollarSign className="h-4 w-4 mr-2" />
             {collect.isPending ? 'Collecting...' : 'Collect Fees'}
           </ConfirmButton>
-          <Button variant="outline" onClick={() => setRebalancing(true)} disabled={rebalancing}>
+          <Button variant="outline" onClick={() => setForm('increase')} disabled={form === 'increase'}>
+            <Plus className="h-4 w-4 mr-2" />
+            Add
+          </Button>
+          <Button variant="outline" onClick={() => setForm('decrease')} disabled={form === 'decrease'}>
+            <Minus className="h-4 w-4 mr-2" />
+            Remove
+          </Button>
+          <Button variant="outline" onClick={() => setForm('rebalance')} disabled={form === 'rebalance'}>
             <RefreshCw className="h-4 w-4 mr-2" />
             Rebalance
           </Button>
@@ -147,9 +156,9 @@ export default function PositionDetail() {
             <X className="h-4 w-4 mr-2" />
             {close.isPending ? 'Closing...' : 'Close Position'}
           </ConfirmButton>
-          {rebalancing && (
-            <RebalanceForm position={position} onDone={() => setRebalancing(false)} />
-          )}
+          {form === 'increase' && <IncreaseForm position={position} onDone={closeForm} />}
+          {form === 'decrease' && <DecreaseForm position={position} onDone={closeForm} />}
+          {form === 'rebalance' && <RebalanceForm position={position} onDone={closeForm} />}
         </CardContent>
       </Card>
     </div>

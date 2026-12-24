@@ -50,6 +50,9 @@ solana-sdk = "5.0"
 # converts every key by its bytes.
 orca_whirlpools_client = "8.0"
 orca_whirlpools_core = "2.1"
+# Builds the transactions. It has its own RPC client, of an older version
+orca_whirlpools = "8.0"
+orca_rpc_client = { package = "solana-client", version = "3.1" }
 axum = "0.8"
 rust_decimal = "1.43"
 primitive-types = { version = "0.14", features = ["serde"] }
@@ -65,3 +68,4 @@ rand_distr = "0.6"
 rust_decimal_macros = "1.40"
 prettytable-rs = "0.10"
 futures = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

@@ -4,8 +4,10 @@ use crate::error::ApiError;
 use crate::models::{CreateStrategyRequest, StrategyParameters, StrategyResponse};
 use async_trait::async_trait;
 use chrono::{DateTime, SubsecRound, Utc};
-use clmm_lp_data::prelude::{BaselineRepository, Database, LeaderLock, StrategyRecord};
-use clmm_lp_execution::prelude::{BaselineStore, PnLBaseline};
+use clmm_lp_data::prelude::{
+    BaselineRepository, Database, LeaderLock, OperationRecord, OperationRepository, StrategyRecord,
+};
+use clmm_lp_execution::prelude::{BaselineStore, Operation, OperationStore, PnLBaseline};
 use serde::{Deserialize, Serialize};
 use solana_sdk::pubkey::Pubkey;
 use std::collections::HashMap;
@@ -403,5 +405,62 @@ impl BaselineStore for DatabaseBaselines {
 
     async fn remove(&self, position: &Pubkey) -> anyhow::Result<()> {
         Ok(self.0.delete(&position.to_string()).await?)
+    }
+}
+
+/// Operations in PostgreSQL.
+pub(crate) struct DatabaseOperations(pub OperationRepository);
+
+fn operation_record(operation: &Operation) -> anyhow::Result<OperationRecord> {
+    Ok(OperationRecord {
+        id: operation.id,
+        kind: operation.request.kind().to_string(),
+        status: operation.status.as_str().to_string(),
+        pool_address: operation.pool.to_string(),
+        position_address: operation.request.position().map(|p| p.to_string()),
+        new_position_address: operation.new_position.map(|p| p.to_string()),
+        fee_lamports: operation.fee_lamports.try_into()?,
+        version: operation.version,
+        state: serde_json::to_value(operation)?,
+        created_at: operation.created_at,
+        updated_at: operation.updated_at,
+    })
+}
+
+fn read_operations(states: Vec<serde_json::Value>) -> anyhow::Result<Vec<Operation>> {
+    let operations = states.into_iter().map(serde_json::from_value);
+    Ok(operations.collect::<Result<_, _>>()?)
+}
+
+#[async_trait]
+impl OperationStore for DatabaseOperations {
+    async fn create(&self, operation: &Operation) -> anyhow::Result<bool> {
+        Ok(self.0.insert(&operation_record(operation)?).await?)
+    }
+
+    async fn save(&self, operation: &Operation) -> anyhow::Result<bool> {
+        Ok(self.0.update(&operation_record(operation)?).await?)
+    }
+
+    async fn get(&self, id: Uuid) -> anyhow::Result<Option<Operation>> {
+        let state = self.0.find(id).await?;
+        Ok(state.map(serde_json::from_value).transpose()?)
+    }
+
+    async fn recent(&self, limit: u32) -> anyhow::Result<Vec<Operation>> {
+        read_operations(self.0.find_recent(limit).await?)
+    }
+
+    async fn running(&self) -> anyhow::Result<Vec<Operation>> {
+        read_operations(self.0.find_running().await?)
+    }
+
+    async fn rebalanced_at(&self, position: &Pubkey) -> anyhow::Result<Option<DateTime<Utc>>> {
+        Ok(self.0.rebalanced_at(&position.to_string()).await?)
+    }
+
+    async fn totals(&self, pool: &Pubkey) -> anyhow::Result<(u32, u64)> {
+        let (rebalances, lamports) = self.0.totals(&pool.to_string()).await?;
+        Ok((rebalances.try_into()?, lamports.try_into()?))
     }
 }

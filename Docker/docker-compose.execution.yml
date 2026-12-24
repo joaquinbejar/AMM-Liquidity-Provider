@@ -1,0 +1,22 @@
+# Real execution: the API signs transactions with a wallet. See README.md
+
+services:
+  api:
+    # The wallet can only be read by its owner
+    user: "${WALLET_UID:?set WALLET_UID}"
+    environment:
+      DRY_RUN: "false"
+      WALLET_PATH: /run/secrets/wallet
+      MAX_OPERATION_USD: ${MAX_OPERATION_USD:-100}
+      MAX_SLIPPAGE_BPS: ${MAX_SLIPPAGE_BPS:-100}
+      MAX_PRIORITY_FEE_LAMPORTS: ${MAX_PRIORITY_FEE_LAMPORTS:-1000000}
+    secrets:
+      - source: wallet
+        target: wallet
+        # Only Swarm uses these two. Compose keeps the ones of the file
+        uid: "${WALLET_UID}"
+        mode: 0400
+
+secrets:
+  wallet:
+    file: ${WALLET_FILE:?set WALLET_FILE}

@@ -10,12 +10,16 @@
 
 // RPC provider
 pub use crate::rpc::{
-    AccountNotFound, CommitmentLevel, EndpointHealth, HealthChecker, RpcConfig, RpcProvider,
+    AccountNotFound, CommitmentLevel, EndpointHealth, HealthChecker, NATIVE_MINT, RpcConfig,
+    RpcProvider, TransactionEffects, TransactionStatus,
 };
 
 // Orca
-pub use crate::orca::account::AccountError;
+pub use crate::orca::account::{AccountError, describe_error};
+pub use crate::orca::actions::{Action, OpenAction, SwapAction, WhirlpoolActions};
 pub use crate::orca::pool_reader::{
     WhirlpoolReader, WhirlpoolState, calculate_tick_range, price_to_tick, tick_to_price,
 };
-pub use crate::orca::position_reader::{OnChainPosition, PositionReader, PositionSnapshot};
+pub use crate::orca::position_reader::{
+    OnChainPosition, PositionReader, PositionSnapshot, token_amounts,
+};

@@ -5,6 +5,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use clmm_lp_execution::prelude::ExecutionError;
 use clmm_lp_protocols::prelude::{AccountError, AccountNotFound};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -38,10 +39,6 @@ pub enum ApiError {
     #[error("Validation error: {0}")]
     Validation(String),
 
-    /// Operation without an implementation.
-    #[error("Not implemented: {0}")]
-    NotImplemented(String),
-
     /// Internal server error.
     #[error("Internal error: {0}")]
     Internal(String),
@@ -67,11 +64,6 @@ impl ApiError {
         Self::NotFound(msg.into())
     }
 
-    /// Creates a not implemented error.
-    pub fn not_implemented(msg: impl Into<String>) -> Self {
-        Self::NotImplemented(msg.into())
-    }
-
     /// Creates an internal error.
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::Internal(msg.into())
@@ -91,6 +83,12 @@ impl ApiError {
         Self::ServiceUnavailable("The data source is not available".to_string())
     }
 
+    /// Converts an error of the store of operations.
+    pub fn from_store(error: anyhow::Error) -> Self {
+        warn!(error = %format!("{error:#}"), "Database error");
+        Self::ServiceUnavailable("The database is not available".to_string())
+    }
+
     /// Gets the error code.
     pub fn code(&self) -> &'static str {
         match self {
@@ -100,7 +98,6 @@ impl ApiError {
             Self::NotFound(_) => "NOT_FOUND",
             Self::Conflict(_) => "CONFLICT",
             Self::Validation(_) => "VALIDATION_ERROR",
-            Self::NotImplemented(_) => "NOT_IMPLEMENTED",
             Self::Internal(_) => "INTERNAL_ERROR",
             Self::ServiceUnavailable(_) => "SERVICE_UNAVAILABLE",
         }
@@ -115,7 +112,6 @@ impl ApiError {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         }
@@ -138,6 +134,21 @@ impl IntoResponse for ApiError {
 impl From<anyhow::Error> for ApiError {
     fn from(err: anyhow::Error) -> Self {
         Self::Internal(err.to_string())
+    }
+}
+
+impl From<ExecutionError> for ApiError {
+    fn from(error: ExecutionError) -> Self {
+        match error {
+            ExecutionError::Busy => Self::Conflict(error.to_string()),
+            ExecutionError::NotAllowed(_) | ExecutionError::Rejected(_) => {
+                Self::Validation(error.to_string())
+            }
+            ExecutionError::Failed(..)
+            | ExecutionError::Expired(_)
+            | ExecutionError::Unknown(_) => Self::Internal(error.to_string()),
+            ExecutionError::Other(error) => Self::from_chain(error),
+        }
     }
 }
 

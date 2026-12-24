@@ -7,7 +7,11 @@ import type { components } from './schema'
 type Schemas = components['schemas']
 export type HealthResponse = Schemas['HealthResponse']
 export type Message = Schemas['MessageResponse']
+export type ActionResult = Schemas['ActionResponse']
+export type DecreaseRequest = Schemas['DecreaseRequest']
+export type IncreaseRequest = Schemas['IncreaseRequest']
 export type OpenPositionRequest = Schemas['OpenPositionRequest']
+export type Operation = Schemas['OperationResponse']
 export type Pool = Schemas['PoolResponse']
 export type PoolHour = Schemas['PoolHour']
 export type Position = Schemas['PositionResponse']
@@ -56,13 +60,22 @@ export const getPositions = () => fetchJson<Schemas['ListPositionsResponse']>('/
 export const getPosition = (address: string) =>
   fetchJson<Position>(`/positions/${path(address)}`)
 export const openPosition = (data: OpenPositionRequest) =>
-  fetchJson<Message>('/positions', 'POST', data)
+  fetchJson<ActionResult>('/positions', 'POST', data)
 export const closePosition = (address: string) =>
-  fetchJson<Message>(`/positions/${path(address)}`, 'DELETE')
+  fetchJson<ActionResult>(`/positions/${path(address)}`, 'DELETE')
 export const collectFees = (address: string) =>
-  fetchJson<Message>(`/positions/${path(address)}/collect`, 'POST')
+  fetchJson<ActionResult>(`/positions/${path(address)}/collect`, 'POST')
 export const rebalancePosition = (address: string, data: RebalanceRequest) =>
-  fetchJson<Message>(`/positions/${path(address)}/rebalance`, 'POST', data)
+  fetchJson<ActionResult>(`/positions/${path(address)}/rebalance`, 'POST', data)
+export const increasePosition = (address: string, data: IncreaseRequest) =>
+  fetchJson<ActionResult>(`/positions/${path(address)}/increase`, 'POST', data)
+export const decreasePosition = (address: string, data: DecreaseRequest) =>
+  fetchJson<ActionResult>(`/positions/${path(address)}/decrease`, 'POST', data)
+export const closeAllPositions = () =>
+  fetchJson<Schemas['CloseAllResponse']>('/positions/close-all', 'POST')
+
+// Operations
+export const getOperations = () => fetchJson<Schemas['ListOperationsResponse']>('/operations')
 
 // Strategies
 export const getStrategies = () => fetchJson<Schemas['ListStrategiesResponse']>('/strategies')

@@ -7,6 +7,7 @@ This directory contains Docker configuration for deploying the CLMM Liquidity Pr
 | File | Description |
 |------|-------------|
 | `docker-compose.yml` | Docker Compose/Swarm configuration |
+| `docker-compose.execution.yml` | Adds the wallet, to sign real transactions |
 | `api.Dockerfile` | API server image |
 | `cli.Dockerfile` | CLI tool image |
 | `web.Dockerfile` | Web dashboard image |
@@ -42,6 +43,18 @@ docker service logs clmm-lp_api -f
 docker service scale clmm-lp_api=3 clmm-lp_web=3
 docker stack rm clmm-lp
 ```
+
+## Real Execution
+
+By default everything is a dry run. To let the API sign transactions, set `WALLET_FILE`
+and `WALLET_UID` in `.env`, check the limits below them, and add the second file:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.execution.yml up -d
+```
+
+The wallet is mounted as a secret: it is not in the image nor in the environment. Use a
+wallet with only the funds to manage, and try it first with small limits.
 
 ## Building Images Locally
 

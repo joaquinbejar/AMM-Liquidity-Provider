@@ -4,7 +4,9 @@ use orca_whirlpools_client::{
     ID, POSITION_DISCRIMINATOR, Position, TickArray, WHIRLPOOL_DISCRIMINATOR, Whirlpool,
 };
 use solana_sdk::account::Account;
+use solana_sdk::instruction::InstructionError;
 use solana_sdk::pubkey::Pubkey;
+use solana_sdk::transaction::TransactionError;
 use thiserror::Error;
 
 /// Reasons to reject an account.
@@ -52,10 +54,43 @@ pub(crate) fn decode_tick_array(account: &Account) -> Result<TickArray, AccountE
     TickArray::from_bytes(&account.data).map_err(|_| AccountError::Malformed("tick array"))
 }
 
+/// Describes the error of a transaction, with the meaning of the errors of the
+/// Whirlpool program.
+#[must_use]
+pub fn describe_error(error: &TransactionError) -> String {
+    let program = match error {
+        TransactionError::InstructionError(_, InstructionError::Custom(code)) => {
+            // The client does not export its list of errors
+            match code {
+                6005 => Some("the position is not empty"),
+                6012 => Some("the amounts are not enough for any liquidity"),
+                6017 | 6018 | 6036 | 6037 | 6069 => Some("the price moved more than the slippage"),
+                6035 => Some("there is nothing to swap"),
+                6059 => Some("the position is locked"),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    match program {
+        Some(reason) => format!("{error} ({reason})"),
+        None => error.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::orca::fixtures;
+
+    #[test]
+    fn program_errors_have_a_reason() {
+        let error = |code| TransactionError::InstructionError(4, InstructionError::Custom(code));
+
+        assert!(describe_error(&error(0x177c)).contains("not enough"));
+        // Insufficient funds, in the token program
+        assert_eq!(describe_error(&error(1)), error(1).to_string());
+    }
 
     #[test]
     fn accounts_of_other_programs_are_rejected() {

@@ -3,11 +3,17 @@
 use super::{CommitmentLevel, HealthChecker, RpcConfig};
 use anyhow::{Context, Result};
 use solana_client::nonblocking::rpc_client::RpcClient;
-use solana_client::rpc_config::CommitmentConfig;
-use solana_client::rpc_request::TokenAccountsFilter;
+use solana_client::rpc_config::{
+    CommitmentConfig, RpcSendTransactionConfig, RpcSimulateTransactionConfig,
+};
+use solana_client::rpc_request::{RpcRequest, TokenAccountsFilter};
+use solana_client::rpc_response::RpcSimulateTransactionResult;
 use solana_sdk::account::Account;
+use solana_sdk::hash::Hash;
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::Signature;
+use solana_sdk::transaction::{Transaction, TransactionError};
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -90,6 +96,19 @@ impl RpcProvider {
         endpoints.get(idx).unwrap_or(&endpoints[0]).to_string()
     }
 
+    /// Returns the time limit of each request.
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        self.config.timeout
+    }
+
+    /// Returns the WebSocket URL of the primary endpoint, by the convention of
+    /// Solana: the same host, and the next port if there is one.
+    #[must_use]
+    pub fn websocket_url(&self) -> String {
+        websocket_url(&self.config.primary_url)
+    }
+
     /// Gets an RPC client for the current endpoint.
     async fn get_client(&self) -> RpcClient {
         let endpoint = self.current_endpoint().await;
@@ -102,7 +121,7 @@ impl RpcProvider {
     }
 
     /// Rotates to the next healthy endpoint.
-    async fn rotate_endpoint(&self) {
+    pub(crate) async fn rotate_endpoint(&self) {
         let endpoints = self.config.all_endpoints();
         let mut idx = self.current_endpoint_idx.write().await;
 
@@ -278,41 +297,89 @@ impl RpcProvider {
         .await
     }
 
-    /// Gets the latest blockhash.
-    pub async fn get_latest_blockhash(&self) -> Result<solana_sdk::hash::Hash> {
+    /// Gets a recent blockhash, and the last block height where it is valid.
+    pub async fn get_latest_blockhash(&self) -> Result<(Hash, u64)> {
         self.execute_with_retry(|client| async move {
             client
-                .get_latest_blockhash()
+                .get_latest_blockhash_with_commitment(client.commitment())
                 .await
                 .context("Failed to get latest blockhash")
         })
         .await
     }
 
-    /// Gets transaction status.
-    pub async fn get_signature_status(
+    /// Gets the status of a transaction.
+    pub async fn get_transaction_status(&self, signature: &Signature) -> Result<TransactionStatus> {
+        let signature = *signature;
+        self.execute_with_retry(|client| async move {
+            // First the height: a transaction missing after it was not included before
+            let block_height = client
+                .get_block_height()
+                .await
+                .context("Failed to get block height")?;
+            let status = client
+                .get_signature_statuses_with_history(&[signature])
+                .await
+                .context("Failed to get the transaction status")?
+                .value
+                .into_iter()
+                .next()
+                .flatten();
+            Ok(TransactionStatus {
+                block_height,
+                found: status.is_some(),
+                result: status
+                    .filter(|s| s.satisfies_commitment(CommitmentConfig::confirmed()))
+                    .map(|s| s.err.map_or(Ok(()), Err)),
+            })
+        })
+        .await
+    }
+
+    /// Gets what a confirmed transaction did.
+    pub async fn get_transaction_effects(
         &self,
         signature: &Signature,
-    ) -> Result<Option<solana_sdk::transaction::TransactionError>> {
-        let sig = *signature;
-        self.execute_with_retry(|client| async move {
-            let statuses = client
-                .get_signature_statuses(&[sig])
-                .await
-                .context("Failed to get signature status")?;
+    ) -> Result<TransactionEffects> {
+        let params = serde_json::json!([
+            signature.to_string(),
+            {
+                "encoding": "json",
+                "commitment": "confirmed",
+                "maxSupportedTransactionVersion": 0
+            }
+        ]);
+        self.execute_with_retry(|client| {
+            let params = params.clone();
+            async move {
+                let transaction: serde_json::Value = client
+                    .send(RpcRequest::GetTransaction, params)
+                    .await
+                    .context("Failed to get the transaction")?;
+                TransactionEffects::from_json(&transaction)
+                    .context("The transaction is not available yet")
+            }
+        })
+        .await
+    }
 
-            Ok(statuses
-                .value
-                .first()
-                .and_then(|s| s.as_ref().and_then(|status| status.err.clone())))
+    /// Gets the priority fees paid lately to write in some accounts, in
+    /// micro-lamports per compute unit.
+    pub async fn get_priority_fees(&self, accounts: &[Pubkey]) -> Result<Vec<u64>> {
+        self.execute_with_retry(|client| async move {
+            Ok(client
+                .get_recent_prioritization_fees(accounts)
+                .await
+                .context("Failed to get the priority fees")?
+                .into_iter()
+                .map(|fee| fee.prioritization_fee)
+                .collect())
         })
         .await
     }
 
     /// Gets the health status of all endpoints.
-    pub async fn get_health_status(
-        &self,
-    ) -> std::collections::HashMap<String, super::EndpointHealth> {
+    pub async fn get_health_status(&self) -> HashMap<String, super::EndpointHealth> {
         self.health.get_all_health().await
     }
 
@@ -324,59 +391,121 @@ impl RpcProvider {
         }
     }
 
-    /// Simulates a transaction without broadcasting.
+    /// Simulates a transaction. It needs neither signatures nor a blockhash.
     pub async fn simulate_transaction(
         &self,
-        transaction: &solana_sdk::transaction::Transaction,
-    ) -> Result<solana_client::rpc_response::RpcSimulateTransactionResult> {
-        let tx = transaction.clone();
-        self.execute_with_retry(|client| {
-            let tx = tx.clone();
-            async move {
-                let response = client
-                    .simulate_transaction(&tx)
-                    .await
-                    .context("Failed to simulate transaction")?;
-                Ok(response.value)
-            }
+        transaction: &Transaction,
+    ) -> Result<RpcSimulateTransactionResult> {
+        self.execute_with_retry(|client| async move {
+            let config = RpcSimulateTransactionConfig {
+                sig_verify: false,
+                replace_recent_blockhash: true,
+                commitment: Some(client.commitment()),
+                ..RpcSimulateTransactionConfig::default()
+            };
+            Ok(client
+                .simulate_transaction_with_config(transaction, config)
+                .await
+                .context("Failed to simulate transaction")?
+                .value)
         })
         .await
     }
 
-    /// Sends and confirms a transaction.
-    pub async fn send_and_confirm_transaction(
-        &self,
-        transaction: &solana_sdk::transaction::Transaction,
-    ) -> Result<Signature> {
-        let tx = transaction.clone();
-        self.execute_with_retry(|client| {
-            let tx = tx.clone();
-            async move {
-                client
-                    .send_and_confirm_transaction(&tx)
-                    .await
-                    .context("Failed to send and confirm transaction")
+    /// Sends a signed transaction once, without checks. Sending the same one again
+    /// is safe: its signature can only be included once.
+    pub async fn send_transaction(&self, transaction: &Transaction) -> Result<()> {
+        let config = RpcSendTransactionConfig {
+            skip_preflight: true,
+            max_retries: Some(0),
+            ..RpcSendTransactionConfig::default()
+        };
+        let client = self.get_client().await;
+        match client
+            .send_transaction_with_config(transaction, config)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                self.rotate_endpoint().await;
+                Err(e).context("Failed to send transaction")
             }
-        })
-        .await
+        }
+    }
+}
+
+/// Where a transaction is.
+#[derive(Debug, Clone)]
+pub struct TransactionStatus {
+    /// Block height when it was looked for.
+    pub block_height: u64,
+    /// Whether some block has it, even if it is not confirmed.
+    pub found: bool,
+    /// Its result, once confirmed.
+    pub result: Option<Result<(), TransactionError>>,
+}
+
+/// What a transaction did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransactionEffects {
+    /// Fee paid, in lamports, with the priority fee.
+    pub fee: u64,
+    /// Changes of the token balances, by owner and mint.
+    pub token_changes: HashMap<(Pubkey, Pubkey), i128>,
+}
+
+impl TransactionEffects {
+    fn from_json(transaction: &serde_json::Value) -> Option<Self> {
+        let meta = transaction.get("meta")?;
+        let mut effects = Self {
+            fee: meta.get("fee")?.as_u64()?,
+            ..Self::default()
+        };
+        for (field, sign) in [("preTokenBalances", -1), ("postTokenBalances", 1)] {
+            for balance in meta.get(field)?.as_array()? {
+                let owner = balance.get("owner")?.as_str()?.parse().ok()?;
+                let mint = balance.get("mint")?.as_str()?.parse().ok()?;
+                let amount = balance.pointer("/uiTokenAmount/amount")?.as_str()?;
+                *effects.token_changes.entry((owner, mint)).or_default() +=
+                    sign * amount.parse::<i128>().ok()?;
+            }
+        }
+        Some(effects)
     }
 
-    /// Sends a transaction without waiting for confirmation.
-    pub async fn send_transaction(
-        &self,
-        transaction: &solana_sdk::transaction::Transaction,
-    ) -> Result<Signature> {
-        let tx = transaction.clone();
-        self.execute_with_retry(|client| {
-            let tx = tx.clone();
-            async move {
-                client
-                    .send_transaction(&tx)
-                    .await
-                    .context("Failed to send transaction")
-            }
-        })
-        .await
+    /// Amount of a pool token that the wallet received, or paid if negative.
+    ///
+    /// Wrapped SOL goes through temporary accounts that are closed in the same
+    /// transaction, so it is measured in the pool.
+    #[must_use]
+    pub fn received(&self, wallet: &Pubkey, pool: &Pubkey, mint: &Pubkey) -> i128 {
+        let change = |owner: &Pubkey| {
+            self.token_changes
+                .get(&(*owner, *mint))
+                .copied()
+                .unwrap_or_default()
+        };
+        if *mint == NATIVE_MINT {
+            -change(pool)
+        } else {
+            change(wallet)
+        }
+    }
+}
+
+/// Mint of wrapped SOL.
+pub const NATIVE_MINT: Pubkey =
+    Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+
+fn websocket_url(url: &str) -> String {
+    let url = url.replacen("http", "ws", 1);
+    let (base, port) = match url.trim_end_matches('/').rsplit_once(':') {
+        Some((base, port)) => (base, port.parse::<u16>().ok()),
+        None => return url,
+    };
+    match port.and_then(|port| port.checked_add(1)) {
+        Some(port) => format!("{base}:{port}"),
+        None => url,
     }
 }
 
@@ -419,6 +548,61 @@ mod tests {
             })
         );
         assert_eq!(TokenBalance::from_parsed(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn websocket_urls_follow_the_convention() {
+        for (http, ws) in [
+            (
+                "https://api.devnet.solana.com",
+                "wss://api.devnet.solana.com",
+            ),
+            ("http://127.0.0.1:8899", "ws://127.0.0.1:8900"),
+            (
+                "https://rpc.example.com/?api-key=a",
+                "wss://rpc.example.com/?api-key=a",
+            ),
+        ] {
+            assert_eq!(websocket_url(http), ws);
+        }
+    }
+
+    #[test]
+    fn effects_measure_wrapped_sol_in_the_pool() {
+        let (wallet, pool, usdc) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let balance = |owner: Pubkey, mint: Pubkey, amount: &str| {
+            serde_json::json!({
+                "owner": owner.to_string(), "mint": mint.to_string(),
+                "uiTokenAmount": {"amount": amount}
+            })
+        };
+        let transaction = serde_json::json!({"meta": {
+            "fee": 5000,
+            "preTokenBalances": [
+                balance(pool, NATIVE_MINT, "100"),
+                balance(pool, usdc, "1000"),
+            ],
+            // The wallet had no USDC account before
+            "postTokenBalances": [
+                balance(pool, NATIVE_MINT, "70"),
+                balance(pool, usdc, "1200"),
+                balance(wallet, usdc, "5"),
+            ]
+        }});
+
+        let effects = TransactionEffects::from_json(&transaction).unwrap();
+
+        assert_eq!(effects.fee, 5000);
+        assert_eq!(effects.received(&wallet, &pool, &NATIVE_MINT), 30);
+        assert_eq!(effects.received(&wallet, &pool, &usdc), 5);
+        assert_eq!(
+            TransactionEffects::from_json(&serde_json::Value::Null),
+            None
+        );
     }
 
     #[tokio::test]

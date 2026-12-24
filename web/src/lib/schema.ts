@@ -116,6 +116,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/operations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List the last operations. */
+        get: operations["list_operations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/operations/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get an operation. */
+        get: operations["get_operation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/pools": {
         parameters: {
             query?: never;
@@ -202,6 +236,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/positions/close-all": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stop every strategy, and close every position of the wallet.
+         * @description It uses the maximum slippage. A position with another operation running is
+         *     reported as failed: repeat the request when it ends.
+         */
+        post: operations["close_all_positions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/positions/{address}": {
         parameters: {
             query?: never;
@@ -213,7 +268,7 @@ export interface paths {
         get: operations["get_position"];
         put?: never;
         post?: never;
-        /** Close a position. */
+        /** Withdraw everything and close a position. */
         delete: operations["close_position"];
         options?: never;
         head?: never;
@@ -229,8 +284,42 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Collect fees from a position. */
+        /** Collect the fees and rewards of a position. */
         post: operations["collect_fees"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/positions/{address}/decrease": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Remove part of the liquidity of a position. */
+        post: operations["decrease_position"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/positions/{address}/increase": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Add liquidity to a position. */
+        post: operations["increase_position"];
         delete?: never;
         options?: never;
         head?: never;
@@ -263,7 +352,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Rebalance a position. */
+        /**
+         * Move a position to another range: it closes it, swaps what is needed, and opens
+         *     a new one.
+         */
         post: operations["rebalance_position"];
         delete?: never;
         options?: never;
@@ -363,11 +455,33 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description Answer to a request that changes a position. */
+        ActionResponse: {
+            /** @description What happened. */
+            message: string;
+            operation?: components["schemas"]["OperationResponse"] | null;
+        };
         /**
          * @description Circuit breaker status.
          * @enum {string}
          */
         CircuitBreakerStatus: "closed" | "open" | "half_open";
+        /** @description Answer to the request to close every position. */
+        CloseAllResponse: {
+            /** @description Positions that could not be closed. The request can be repeated. */
+            failed: components["schemas"]["CloseFailure"][];
+            /** @description What happened. */
+            message: string;
+            /** @description Operations that were started. Empty in dry run. */
+            operations: components["schemas"]["OperationResponse"][];
+        };
+        /** @description Position that could not be closed. */
+        CloseFailure: {
+            /** @description Reason. */
+            error: string;
+            /** @description Position address. */
+            position_address: string;
+        };
         /** @description Component health status. */
         ComponentHealth: {
             /** @description Circuit breaker status. */
@@ -396,6 +510,16 @@ export interface components {
             /** @description Strategy type. */
             strategy_type: components["schemas"]["StrategyType"];
         };
+        /** @description Request to remove part of the liquidity of a position. */
+        DecreaseRequest: {
+            /** @description Percentage of the liquidity (50 is half of it). */
+            liquidity_pct: string;
+            /**
+             * Format: int32
+             * @description Slippage tolerance in basis points.
+             */
+            slippage_tolerance_bps?: number;
+        };
         /** @description Error response body. */
         ErrorResponse: {
             /** @description Error code. */
@@ -418,6 +542,34 @@ export interface components {
             uptime_secs: number;
             /** @description Version. */
             version: string;
+        };
+        /** @description Request to add liquidity to a position. */
+        IncreaseRequest: {
+            /**
+             * Format: int64
+             * @description Maximum amount of token A to deposit, in its smallest unit.
+             */
+            amount_a: number;
+            /**
+             * Format: int64
+             * @description Maximum amount of token B to deposit, in its smallest unit.
+             */
+            amount_b: number;
+            /**
+             * @description Identifier for the operation, chosen by the client. Repeating a request with
+             *     the same one does not repeat the operation.
+             */
+            operation_id?: string | null;
+            /**
+             * Format: int32
+             * @description Slippage tolerance in basis points.
+             */
+            slippage_tolerance_bps?: number;
+        };
+        /** @description List operations response. */
+        ListOperationsResponse: {
+            /** @description Last operations, newest first. */
+            operations: components["schemas"]["OperationResponse"][];
         };
         /** @description List pools response. */
         ListPoolsResponse: {
@@ -449,14 +601,19 @@ export interface components {
         OpenPositionRequest: {
             /**
              * Format: int64
-             * @description Amount of token A to deposit.
+             * @description Maximum amount of token A to deposit, in its smallest unit.
              */
             amount_a: number;
             /**
              * Format: int64
-             * @description Amount of token B to deposit.
+             * @description Maximum amount of token B to deposit, in its smallest unit.
              */
             amount_b: number;
+            /**
+             * @description Identifier for the operation, chosen by the client. Repeating a request with
+             *     the same one does not repeat the operation.
+             */
+            operation_id?: string | null;
             /** @description Pool address. */
             pool_address: string;
             /**
@@ -474,6 +631,54 @@ export interface components {
              * @description Upper tick of the range.
              */
             tick_upper: number;
+        };
+        /** @description A change of a position. It can need several transactions. */
+        OperationResponse: {
+            /** @description Token A that went to the wallet, or left it if negative, in its smallest unit. */
+            amount_a: string;
+            /** @description Token B that went to the wallet, or left it if negative, in its smallest unit. */
+            amount_b: string;
+            /**
+             * Format: int32
+             * @description Failed attempts of the current step.
+             */
+            attempts: number;
+            /** @description Creation time. */
+            created_at: string;
+            /** @description Last error. If it failed, it says where the tokens are. */
+            error?: string | null;
+            /**
+             * Format: int64
+             * @description Fees of the transactions, in lamports.
+             */
+            fee_lamports: number;
+            /** @description Identifier. */
+            id: string;
+            /** @description Kind: open, increase, decrease, collect, close or rebalance. */
+            kind: string;
+            /** @description Position that is opened. It exists once the operation is done. */
+            new_position_address?: string | null;
+            /** @description Pool address. */
+            pool_address: string;
+            /** @description Position that is changed. */
+            position_address?: string | null;
+            /** @description Who asked for it, and why. */
+            reason: string;
+            /** @description Time of the next attempt. */
+            retry_at?: string | null;
+            /** @description Signatures of the confirmed transactions. */
+            signatures: string[];
+            /**
+             * Format: int32
+             * @description Maximum slippage of each transaction, in basis points.
+             */
+            slippage_tolerance_bps: number;
+            /** @description Status: running, done or failed. */
+            status: string;
+            /** @description Next transaction, if it is running. */
+            step?: string | null;
+            /** @description Time of the last change. */
+            updated_at: string;
         };
         /** @description PnL response. It counts from `tracked_since`. */
         PnLResponse: {
@@ -793,7 +998,7 @@ export interface components {
             positions: number;
             /**
              * Format: int32
-             * @description Rebalances since the server started.
+             * @description Rebalances done in its pool.
              */
             rebalance_count: number;
             /** @description Strategy ID. */
@@ -808,7 +1013,7 @@ export interface components {
             total_pnl_usd: string;
             /**
              * Format: int64
-             * @description Transaction costs since the server started, in lamports.
+             * @description Fees of the transactions in its pool, in lamports.
              */
             total_tx_costs_lamports: number;
             /** @description Current value in USD. */
@@ -1024,6 +1229,70 @@ export interface operations {
             };
         };
     };
+    list_operations: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of operations, up to 200. Default: 50. */
+                limit?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Last operations, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListOperationsResponse"];
+                };
+            };
+            /** @description Database not available */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_operation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Operation ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Operation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationResponse"];
+                };
+            };
+            /** @description Operation not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     list_pools: {
         parameters: {
             query?: {
@@ -1215,28 +1484,70 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Dry run result */
+            /** @description Dry run: it was simulated */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MessageResponse"];
+                    "application/json": components["schemas"]["ActionResponse"];
                 };
             };
-            /** @description Invalid request */
-            400: {
+            /** @description Operation started */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
             };
-            /** @description Not implemented outside dry run */
-            501: {
+            /** @description A limit or the simulation rejects it */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    close_all_positions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Dry run: it was simulated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CloseAllResponse"];
+                };
+            };
+            /** @description Operations started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CloseAllResponse"];
+                };
+            };
+            /** @description Database not available */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
         };
     };
@@ -1282,13 +1593,22 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Position closed */
+            /** @description Dry run: it was simulated */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MessageResponse"];
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Operation started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
                 };
             };
             /** @description Position not found */
@@ -1296,14 +1616,27 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
-            /** @description Not implemented outside dry run */
-            501: {
+            /** @description Another operation is changing the position */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description A limit or the simulation rejects it */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
         };
     };
@@ -1319,13 +1652,22 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Fees collected */
+            /** @description Dry run: it was simulated */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MessageResponse"];
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Operation started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
                 };
             };
             /** @description Position not found */
@@ -1333,14 +1675,153 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
-            /** @description Not implemented outside dry run */
-            501: {
+            /** @description Another operation is changing the position */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description A limit or the simulation rejects it */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    decrease_position: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Position address */
+                address: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecreaseRequest"];
+            };
+        };
+        responses: {
+            /** @description Dry run: it was simulated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Operation started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Position not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Another operation is changing the position */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description A limit or the simulation rejects it */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    increase_position: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Position address */
+                address: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IncreaseRequest"];
+            };
+        };
+        responses: {
+            /** @description Dry run: it was simulated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Operation started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Position not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Another operation is changing the position */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description A limit or the simulation rejects it */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
         };
     };
@@ -1397,13 +1878,22 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Position rebalanced */
+            /** @description Dry run: it was simulated */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MessageResponse"];
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Operation started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
                 };
             };
             /** @description Position not found */
@@ -1411,14 +1901,27 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
-            /** @description Not implemented outside dry run */
-            501: {
+            /** @description Another operation is changing the position */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description A limit or the simulation rejects it */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
         };
     };

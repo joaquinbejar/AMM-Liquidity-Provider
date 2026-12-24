@@ -1,7 +1,7 @@
 // WebSocket client for real-time updates
 
 import { getApiKey } from './auth'
-import type { Position } from './api'
+import type { Operation, Position } from './api'
 
 export type PositionUpdate = {
   position_address: string
@@ -9,8 +9,7 @@ export type PositionUpdate = {
 } & (
   | { update_type: 'position_update'; data: Position }
   | { update_type: 'position_removed'; data: null }
-  // Actions simulated by a dry run: nothing changed on-chain
-  | { update_type: `${string}_simulated`; data: unknown }
+  | { update_type: 'operation_update'; data: Operation }
 )
 
 export interface AlertUpdate {

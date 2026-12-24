@@ -3,13 +3,11 @@
 //! Requests only change the store. This is the only place that starts and stops
 //! executors, and only in the replica that holds the leader lock.
 
-use crate::state::AlertUpdate;
+use crate::state::{AlertUpdate, ExecutionConfig};
 use crate::store::{Strategy, StrategyStore};
 use anyhow::Context;
 use chrono::{DateTime, Utc};
-use clmm_lp_execution::prelude::{
-    LifecycleTracker, PositionMonitor, StrategyExecutor, TransactionManager,
-};
+use clmm_lp_execution::prelude::{CircuitBreaker, Operator, PositionMonitor, StrategyExecutor};
 use clmm_lp_protocols::prelude::RpcProvider;
 use solana_sdk::pubkey::Pubkey;
 use std::collections::HashMap;
@@ -45,14 +43,17 @@ pub struct Supervisor {
     store: Arc<StrategyStore>,
     provider: Arc<RpcProvider>,
     monitor: Arc<PositionMonitor>,
-    tx_manager: Arc<TransactionManager>,
-    lifecycle: Arc<LifecycleTracker>,
+    operator: Arc<Operator>,
+    breaker: Arc<CircuitBreaker>,
     alerts: broadcast::Sender<AlertUpdate>,
     /// Whether every strategy only simulates its actions.
     dry_run: bool,
+    execution: ExecutionConfig,
     /// Whether this replica is the one that executes.
     leader: Arc<AtomicBool>,
     executors: Mutex<HashMap<Uuid, Running>>,
+    /// Continues the operations that are not finished.
+    operations: Mutex<Option<JoinHandle<()>>>,
     wake: Arc<Notify>,
 }
 
@@ -64,22 +65,25 @@ impl Supervisor {
         store: Arc<StrategyStore>,
         provider: Arc<RpcProvider>,
         monitor: Arc<PositionMonitor>,
-        tx_manager: Arc<TransactionManager>,
-        lifecycle: Arc<LifecycleTracker>,
+        operator: Arc<Operator>,
+        breaker: Arc<CircuitBreaker>,
         alerts: broadcast::Sender<AlertUpdate>,
         dry_run: bool,
+        execution: ExecutionConfig,
         leader: Arc<AtomicBool>,
     ) -> Self {
         Self {
             store,
             provider,
             monitor,
-            tx_manager,
-            lifecycle,
+            operator,
+            breaker,
             alerts,
             dry_run,
+            execution,
             leader,
             executors: Mutex::default(),
+            operations: Mutex::default(),
             wake: Arc::default(),
         }
     }
@@ -118,6 +122,9 @@ impl Supervisor {
         let leader = self.store.lead().await;
         if self.leader.swap(leader, Ordering::Relaxed) != leader {
             info!(leader, "This replica changed its role");
+        }
+        if leader && !self.dry_run {
+            self.resume_operations().await;
         }
 
         let wanted: HashMap<Uuid, Strategy> = if leader {
@@ -169,6 +176,19 @@ impl Supervisor {
         }
     }
 
+    async fn resume_operations(&self) {
+        let mut task = self.operations.lock().await;
+        if task.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        let operator = self.operator.clone();
+        *task = Some(tokio::spawn(async move {
+            if let Err(e) = operator.resume().await {
+                warn!(error = %format!("{e:#}"), "Cannot read the operations");
+            }
+        }));
+    }
+
     fn start(&self, strategy: &Strategy) -> anyhow::Result<Running> {
         let settings = &strategy.settings;
         let pool: Pubkey = settings.pool_address.parse().context("Invalid pool")?;
@@ -176,11 +196,11 @@ impl Supervisor {
         let mut executor = StrategyExecutor::new(
             self.provider.clone(),
             self.monitor.clone(),
-            self.tx_manager.clone(),
-            self.lifecycle.clone(),
-            settings.executor_config(self.dry_run),
+            self.operator.clone(),
+            settings.executor_config(self.dry_run, &self.execution),
         );
         executor.set_pool(pool);
+        executor.set_monitor_breaker(self.breaker.clone());
         executor.set_decision_config(settings.decision_config());
         let executor = Arc::new(executor);
 
@@ -207,6 +227,9 @@ impl Supervisor {
     /// Stops every executor, waits for their actions and gives up the lead.
     /// The strategies stay as running in the store, for the next leader.
     pub async fn shutdown(&self) {
+        // What is not finished continues in the next leader
+        self.operator.stop();
+        let operations = self.operations.lock().await.take();
         let executors: Vec<_> = self.executors.lock().await.drain().collect();
         for (_, running) in &executors {
             running.executor.stop();
@@ -215,9 +238,12 @@ impl Supervisor {
             for (_, running) in executors {
                 let _ = running.task.await;
             }
+            if let Some(operations) = operations {
+                let _ = operations.await;
+            }
         });
         if finished.await.is_err() {
-            warn!("Some strategies did not stop in time");
+            warn!("Some actions did not stop in time");
         }
         self.leader.store(false, Ordering::Relaxed);
         self.store.step_down().await;

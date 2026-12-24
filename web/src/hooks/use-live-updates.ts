@@ -16,6 +16,7 @@ export function useLiveUpdates(): boolean {
       } else if (update.update_type === 'position_removed') {
         queryClient.removeQueries({ queryKey: ['position', update.position_address] })
       } else {
+        queryClient.invalidateQueries({ queryKey: ['operations'] })
         return
       }
       queryClient.invalidateQueries({ queryKey: ['positions'] })

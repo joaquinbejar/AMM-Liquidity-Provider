@@ -1,15 +1,6 @@
-//! Transaction building and management.
-//!
-//! Provides transaction lifecycle handling including:
-//! - Transaction building
-//! - Priority fee estimation
-//! - Simulation
-//! - Confirmation tracking
+//! The only way to send transactions: simulate, set the compute budget, sign, send
+//! and confirm.
 
-mod builder;
 mod manager;
-mod types;
 
-pub use builder::*;
 pub use manager::*;
-pub use types::{PriorityLevel, TransactionResult, TransactionStatus};

@@ -5,9 +5,17 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { InputField } from '@/components/ui/field'
 import { QueryMessage } from '@/components/QueryMessage'
 import { useAction } from '@/hooks/use-action'
-import { getPool, openPosition, rebalancePosition, type Pool, type Position } from '@/lib/api'
+import {
+  decreasePosition,
+  getPool,
+  increasePosition,
+  openPosition,
+  rebalancePosition,
+  type Pool,
+  type Position,
+} from '@/lib/api'
 import { priceToTick, toBaseUnits } from '@/lib/ticks'
-import { formatPrice, pairName } from '@/lib/utils'
+import { formatPrice, newId, pairName } from '@/lib/utils'
 
 const usePool = (address: string) =>
   useQuery({
@@ -49,6 +57,38 @@ function RangeFields({
   )
 }
 
+function AmountFields({
+  pool,
+  a,
+  b,
+  onA,
+  onB,
+}: {
+  pool: Pool
+  a: string
+  b: string
+  onA: (value: string) => void
+  onB: (value: string) => void
+}) {
+  const number = { type: 'number', min: 0, step: 'any', required: true }
+  return (
+    <>
+      <InputField
+        label={`Maximum ${pool.token_a.symbol ?? 'token A'}`}
+        {...number}
+        value={a}
+        onChange={(e) => onA(e.target.value)}
+      />
+      <InputField
+        label={`Maximum ${pool.token_b.symbol ?? 'token B'}`}
+        {...number}
+        value={b}
+        onChange={(e) => onB(e.target.value)}
+      />
+    </>
+  )
+}
+
 export function OpenPositionForm({ initialPool, onDone }: { initialPool: string; onDone: () => void }) {
   const [address, setAddress] = useState(initialPool)
   const [lower, setLower] = useState('')
@@ -56,11 +96,13 @@ export function OpenPositionForm({ initialPool, onDone }: { initialPool: string;
   const [amountA, setAmountA] = useState('')
   const [amountB, setAmountB] = useState('')
   const [slippage, setSlippage] = useState('0.5')
+  // Sending the form again after a timeout must not open two positions
+  const [operationId] = useState(newId)
   const { data: pool, error } = usePool(address)
-  const open = useAction(openPosition, { refresh: ['positions'], onSuccess: onDone })
+  const open = useAction(openPosition, { refresh: ['positions', 'operations'], onSuccess: onDone })
 
   const range = pool && lower && upper ? rangeOf(lower, upper, pool) : undefined
-  const amount = { type: 'number', min: 0, step: 'any', required: true }
+  const number = { type: 'number', min: 0, step: 'any', required: true }
 
   return (
     <Card>
@@ -80,6 +122,7 @@ export function OpenPositionForm({ initialPool, onDone }: { initialPool: string;
               amount_a: toBaseUnits(Number(amountA), pool.token_a.decimals),
               amount_b: toBaseUnits(Number(amountB), pool.token_b.decimals),
               slippage_tolerance_bps: Math.round(Number(slippage) * 100),
+              operation_id: operationId,
             })
           }}
         >
@@ -94,22 +137,11 @@ export function OpenPositionForm({ initialPool, onDone }: { initialPool: string;
           {pool ? (
             <>
               <RangeFields pool={pool} lower={lower} upper={upper} onLower={setLower} onUpper={setUpper} />
-              <InputField
-                label={`Amount of ${pool.token_a.symbol ?? 'token A'}`}
-                {...amount}
-                value={amountA}
-                onChange={(e) => setAmountA(e.target.value)}
-              />
-              <InputField
-                label={`Amount of ${pool.token_b.symbol ?? 'token B'}`}
-                {...amount}
-                value={amountB}
-                onChange={(e) => setAmountB(e.target.value)}
-              />
+              <AmountFields pool={pool} a={amountA} b={amountB} onA={setAmountA} onB={setAmountB} />
               <InputField
                 label="Maximum slippage (%)"
-                {...amount}
-                max={100}
+                {...number}
+                max={10}
                 value={slippage}
                 onChange={(e) => setSlippage(e.target.value)}
               />
@@ -145,7 +177,7 @@ export function RebalanceForm({ position, onDone }: { position: Position; onDone
   const rebalance = useAction(
     ([new_tick_lower, new_tick_upper]: [number, number]) =>
       rebalancePosition(position.address, { new_tick_lower, new_tick_upper }),
-    { refresh: ['position', 'positions'], onSuccess: onDone },
+    { refresh: ['position', 'positions', 'operations'], onSuccess: onDone },
   )
   if (!pool) return <QueryMessage error={error} />
 
@@ -171,5 +203,88 @@ export function RebalanceForm({ position, onDone }: { position: Position; onDone
         </Button>
       </div>
     </form>
+  )
+}
+
+export function IncreaseForm({ position, onDone }: { position: Position; onDone: () => void }) {
+  const [amountA, setAmountA] = useState('')
+  const [amountB, setAmountB] = useState('')
+  const [operationId] = useState(newId)
+  const { data: pool, error } = usePool(position.pool_address)
+  const increase = useAction(
+    (pool: Pool) =>
+      increasePosition(position.address, {
+        amount_a: toBaseUnits(Number(amountA), pool.token_a.decimals),
+        amount_b: toBaseUnits(Number(amountB), pool.token_b.decimals),
+        operation_id: operationId,
+      }),
+    { refresh: ['position', 'positions', 'operations'], onSuccess: onDone },
+  )
+  if (!pool) return <QueryMessage error={error} />
+
+  return (
+    <form
+      className="grid w-full gap-4 sm:grid-cols-2"
+      onSubmit={(event) => {
+        event.preventDefault()
+        increase.mutate(pool)
+      }}
+    >
+      <p className="text-sm text-muted-foreground sm:col-span-2">
+        Both tokens are needed while the position is in range. What does not fit stays in the wallet.
+      </p>
+      <AmountFields pool={pool} a={amountA} b={amountB} onA={setAmountA} onB={setAmountB} />
+      <FormButtons label="Add liquidity" pending={increase.isPending} onCancel={onDone} />
+    </form>
+  )
+}
+
+export function DecreaseForm({ position, onDone }: { position: Position; onDone: () => void }) {
+  const [percent, setPercent] = useState('50')
+  const decrease = useAction(
+    () => decreasePosition(position.address, { liquidity_pct: percent }),
+    { refresh: ['position', 'positions', 'operations'], onSuccess: onDone },
+  )
+  return (
+    <form
+      className="grid w-full gap-4 sm:grid-cols-2"
+      onSubmit={(event) => {
+        event.preventDefault()
+        decrease.mutate(undefined)
+      }}
+    >
+      <InputField
+        label="Liquidity to remove (%)"
+        type="number"
+        min={0.01}
+        max={100}
+        step={0.01}
+        required
+        value={percent}
+        onChange={(e) => setPercent(e.target.value)}
+      />
+      <FormButtons label="Remove liquidity" pending={decrease.isPending} onCancel={onDone} />
+    </form>
+  )
+}
+
+function FormButtons({
+  label,
+  pending,
+  onCancel,
+}: {
+  label: string
+  pending: boolean
+  onCancel: () => void
+}) {
+  return (
+    <div className="flex gap-2 sm:col-span-2">
+      <Button type="submit" disabled={pending}>
+        {pending ? 'Sending...' : label}
+      </Button>
+      <Button type="button" variant="outline" onClick={onCancel}>
+        Cancel
+      </Button>
+    </div>
   )
 }

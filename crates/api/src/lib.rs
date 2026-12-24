@@ -25,6 +25,8 @@ pub mod middleware;
 pub mod models;
 /// OpenAPI documentation.
 pub mod openapi;
+/// Wiring of the operations.
+pub mod operations;
 /// Statistics of the pools.
 pub mod pool_directory;
 /// Route definitions.

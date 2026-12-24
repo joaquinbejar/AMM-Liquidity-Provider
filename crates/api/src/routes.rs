@@ -35,6 +35,8 @@ pub fn create_router(state: AppState) -> Router {
         .route("/positions", get(handlers::list_positions))
         .route("/positions/{address}", get(handlers::get_position))
         .route("/positions/{address}/pnl", get(handlers::get_position_pnl))
+        .route("/operations", get(handlers::list_operations))
+        .route("/operations/{id}", get(handlers::get_operation))
         .route("/strategies", get(handlers::list_strategies))
         .route("/strategies/{id}", get(handlers::get_strategy))
         .route(
@@ -57,6 +59,15 @@ pub fn create_router(state: AppState) -> Router {
     let execute = Router::new()
         .route("/positions", post(handlers::open_position))
         .route("/positions/{address}", delete(handlers::close_position))
+        .route("/positions/close-all", post(handlers::close_all_positions))
+        .route(
+            "/positions/{address}/increase",
+            post(handlers::increase_position),
+        )
+        .route(
+            "/positions/{address}/decrease",
+            post(handlers::decrease_position),
+        )
         .route("/positions/{address}/collect", post(handlers::collect_fees))
         .route(
             "/positions/{address}/rebalance",

@@ -2,15 +2,18 @@
 
 use crate::auth::AuthConfig;
 use crate::metrics::HttpMetrics;
+use crate::operations::{LeaderGuard, OperationMetrics, on_change};
 use crate::pool_directory::PoolDirectory;
-use crate::store::{DatabaseBaselines, StrategyStore};
+use crate::store::{DatabaseBaselines, DatabaseOperations, StrategyStore};
 use crate::supervisor::Supervisor;
-use crate::tracking::{TrackingConfig, build_monitor};
+use crate::tracking::{TrackingConfig, build_monitor, jupiter};
 use clmm_lp_data::prelude::{Database, GeckoTerminalProvider};
 use clmm_lp_execution::prelude::{
-    CircuitBreaker, LifecycleTracker, PositionMonitor, TransactionConfig, TransactionManager,
+    CircuitBreaker, MemoryOperationStore, OperationLimits, OperationStore, Operator,
+    PositionMonitor, TransactionConfig, TransactionManager, Wallet,
 };
 use clmm_lp_protocols::prelude::{RpcConfig, RpcProvider};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -24,12 +27,12 @@ pub struct AppState {
     pub provider: Arc<RpcProvider>,
     /// Position monitor.
     pub monitor: Arc<PositionMonitor>,
-    /// Transaction manager.
-    pub tx_manager: Arc<TransactionManager>,
+    /// Executes operations.
+    pub operator: Arc<Operator>,
+    /// Counters of the operations.
+    pub operation_metrics: Arc<OperationMetrics>,
     /// Circuit breaker.
     pub circuit_breaker: Arc<CircuitBreaker>,
-    /// Lifecycle tracker.
-    pub lifecycle: Arc<LifecycleTracker>,
     /// Strategies.
     pub strategies: Arc<StrategyStore>,
     /// Runs the strategies.
@@ -54,22 +57,37 @@ pub struct AppState {
 
 impl AppState {
     /// Creates a new application state. Without a database, the strategies are
-    /// kept in memory.
-    pub fn new(rpc_config: RpcConfig, api_config: ApiConfig, database: Option<Database>) -> Self {
+    /// kept in memory. Without a wallet, operations are only simulated.
+    pub fn new(
+        rpc_config: RpcConfig,
+        mut api_config: ApiConfig,
+        database: Option<Database>,
+        wallet: Option<Wallet>,
+    ) -> Self {
         let provider = Arc::new(RpcProvider::new(rpc_config));
-        let tx_manager = Arc::new(TransactionManager::new(
+        let transactions = Arc::new(TransactionManager::new(
             provider.clone(),
-            TransactionConfig::default(),
+            TransactionConfig {
+                max_priority_fee_lamports: api_config.execution.max_priority_fee_lamports,
+                ..TransactionConfig::default()
+            },
         ));
+        // Its own positions are always followed
+        if let Some(wallet) = &wallet
+            && !api_config.tracking.wallets.contains(&wallet.pubkey())
+        {
+            api_config.tracking.wallets.push(wallet.pubkey());
+        }
         let circuit_breaker = Arc::new(CircuitBreaker::default());
-        let lifecycle = Arc::new(LifecycleTracker::new());
         // Nobody leads until the supervisor checks it
         let leader = Arc::new(AtomicBool::new(false));
 
         let (position_tx, _) = broadcast::channel(1000);
         let (alert_tx, _) = broadcast::channel(1000);
+        let prices = jupiter(&api_config.tracking);
         let mut monitor = build_monitor(
             provider.clone(),
+            prices.clone(),
             &api_config.tracking,
             position_tx.clone(),
             alert_tx.clone(),
@@ -80,25 +98,48 @@ impl AppState {
         }
         let monitor = Arc::new(monitor);
 
+        let operations: Arc<dyn OperationStore> = match &database {
+            Some(database) => Arc::new(DatabaseOperations(database.operations())),
+            None => Arc::new(MemoryOperationStore::default()),
+        };
         let dry_run = api_config.dry_run;
         let strategies = Arc::new(StrategyStore::new(database));
+        let operation_metrics = Arc::new(OperationMetrics::default());
+        let mut operator = Operator::new(
+            provider.clone(),
+            transactions,
+            prices,
+            operations,
+            Arc::new(LeaderGuard(strategies.clone())),
+        )
+        .with_limits(api_config.execution.limits.clone())
+        .with_change_callback(on_change(
+            monitor.clone(),
+            operation_metrics.clone(),
+            position_tx.clone(),
+        ));
+        if let Some(wallet) = wallet {
+            operator = operator.with_wallet(Arc::new(wallet));
+        }
+        let operator = Arc::new(operator);
         let supervisor = Arc::new(Supervisor::new(
             strategies.clone(),
             provider.clone(),
             monitor.clone(),
-            tx_manager.clone(),
-            lifecycle.clone(),
+            operator.clone(),
+            circuit_breaker.clone(),
             alert_tx.clone(),
             dry_run,
+            api_config.execution.clone(),
             leader,
         ));
 
         Self {
             provider,
             monitor,
-            tx_manager,
+            operator,
+            operation_metrics,
             circuit_breaker,
-            lifecycle,
             strategies,
             supervisor,
             pools: Arc::default(),
@@ -127,11 +168,6 @@ impl AppState {
         let healthy = matches!(timeout(LIMIT, self.provider.get_slot()).await, Ok(Ok(_)));
         *check = Some((Instant::now(), healthy));
         healthy
-    }
-
-    /// Broadcasts a position update.
-    pub fn broadcast_position_update(&self, update: PositionUpdate) {
-        let _ = self.position_updates.send(update);
     }
 
     /// Broadcasts an alert update.
@@ -169,6 +205,8 @@ pub struct ApiConfig {
     pub dry_run: bool,
     /// Wallet tracking.
     pub tracking: TrackingConfig,
+    /// Execution of operations.
+    pub execution: ExecutionConfig,
 }
 
 impl Default for ApiConfig {
@@ -182,6 +220,28 @@ impl Default for ApiConfig {
             trust_proxy: false,
             dry_run: true,
             tracking: TrackingConfig::default(),
+            execution: ExecutionConfig::default(),
+        }
+    }
+}
+
+/// Configuration of the operations.
+#[derive(Debug, Clone)]
+pub struct ExecutionConfig {
+    /// Keypair file of the wallet that signs. It is not read in dry run.
+    pub wallet_path: Option<PathBuf>,
+    /// Limits of the operations.
+    pub limits: OperationLimits,
+    /// Highest priority fee of a transaction.
+    pub max_priority_fee_lamports: u64,
+}
+
+impl Default for ExecutionConfig {
+    fn default() -> Self {
+        Self {
+            wallet_path: None,
+            limits: OperationLimits::default(),
+            max_priority_fee_lamports: TransactionConfig::default().max_priority_fee_lamports,
         }
     }
 }

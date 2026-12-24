@@ -5,7 +5,7 @@ use crate::handlers::health::init_start_time;
 use crate::middleware::{RateLimit, RateLimiter, rate_limit, request_logging};
 use crate::openapi::ApiDoc;
 use crate::routes::create_versioned_router;
-use crate::state::{ApiConfig, AppState};
+use crate::state::{ApiConfig, AppState, ExecutionConfig};
 use crate::tracking::TrackingConfig;
 use anyhow::Context;
 use axum::{
@@ -14,11 +14,12 @@ use axum::{
     middleware,
 };
 use clmm_lp_data::prelude::Database;
-use clmm_lp_execution::prelude::MonitorConfig;
+use clmm_lp_execution::prelude::{AccountListener, MonitorConfig, OperationLimits, Wallet};
 use clmm_lp_protocols::prelude::{CommitmentLevel, RpcConfig};
 use rust_decimal::Decimal;
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -146,6 +147,7 @@ impl ServerConfig {
                 trust_proxy: parse_var(&get, "API_TRUST_PROXY", api.trust_proxy)?,
                 dry_run: parse_var(&get, "DRY_RUN", api.dry_run)?,
                 tracking: tracking_from_vars(&get)?,
+                execution: execution_from_vars(&get)?,
             },
         })
     }
@@ -201,6 +203,31 @@ fn tracking_from_vars(get: &impl Fn(&str) -> Option<String>) -> anyhow::Result<T
         telegram,
         discord_webhook_url: get("DISCORD_WEBHOOK_URL"),
         webhook_url: get("WEBHOOK_URL"),
+        websocket_url: get("SOLANA_WS_URL"),
+    })
+}
+
+/// Loads the limits of the operations.
+fn execution_from_vars(get: &impl Fn(&str) -> Option<String>) -> anyhow::Result<ExecutionConfig> {
+    let default = ExecutionConfig::default();
+    let limits = OperationLimits {
+        max_operation_usd: parse_var(get, "MAX_OPERATION_USD", default.limits.max_operation_usd)?,
+        max_slippage_bps: parse_var(get, "MAX_SLIPPAGE_BPS", default.limits.max_slippage_bps)?,
+        ..default.limits
+    };
+    // 10%: more than this is never what was meant
+    anyhow::ensure!(
+        (1..=1_000).contains(&limits.max_slippage_bps),
+        "MAX_SLIPPAGE_BPS must be between 1 and 1000"
+    );
+    Ok(ExecutionConfig {
+        wallet_path: get("WALLET_PATH").map(PathBuf::from),
+        limits,
+        max_priority_fee_lamports: parse_var(
+            get,
+            "MAX_PRIORITY_FEE_LAMPORTS",
+            default.max_priority_fee_lamports,
+        )?,
     })
 }
 
@@ -279,12 +306,21 @@ impl ApiServer {
     }
 
     fn with_database(config: ServerConfig, database: Option<Database>) -> anyhow::Result<Self> {
-        config.api_config.auth.validate()?;
-        let state = AppState::new(
-            config.rpc_config.clone(),
-            config.api_config.clone(),
-            database,
-        );
+        let api = &config.api_config;
+        api.auth.validate()?;
+        // In dry run the keys are not even read
+        let wallet = if api.dry_run {
+            None
+        } else {
+            anyhow::ensure!(
+                database.is_some(),
+                "DRY_RUN=false needs DATABASE_URL: a restart would forget operations half done"
+            );
+            let path = api.execution.wallet_path.as_ref();
+            let path = path.context("DRY_RUN=false needs WALLET_PATH")?;
+            Some(Wallet::from_file(path, "main").context("Cannot load the wallet")?)
+        };
+        let state = AppState::new(config.rpc_config.clone(), api.clone(), database, wallet);
         Ok(Self { config, state })
     }
 
@@ -347,6 +383,9 @@ impl ApiServer {
         }
 
         let router = self.build_router()?;
+        if let Some(wallet) = self.state.operator.wallet() {
+            warn!(wallet = %wallet, "Dry run is off: operations use real funds");
+        }
         let monitor = self.state.monitor.clone();
         let breaker = self.state.circuit_breaker.clone();
         let listener = TcpListener::bind((self.config.host.as_str(), self.config.port)).await?;
@@ -365,7 +404,14 @@ impl ApiServer {
             warn!("TRACKED_WALLETS is not set: no position will be tracked");
             None
         } else {
-            Some(tokio::spawn(async move { monitor.run(&breaker).await }))
+            let url = self.config.api_config.tracking.websocket_url.clone();
+            let listener =
+                AccountListener::new(url.unwrap_or_else(|| self.state.provider.websocket_url()));
+            let follower = monitor.clone();
+            Some([
+                tokio::spawn(async move { monitor.run(&breaker).await }),
+                tokio::spawn(async move { follower.follow(&listener).await }),
+            ])
         };
 
         let served = axum::serve(
@@ -375,7 +421,7 @@ impl ApiServer {
         .with_graceful_shutdown(shutdown_signal)
         .await;
 
-        if let Some(task) = tracking {
+        for task in tracking.into_iter().flatten() {
             task.abort();
         }
         supervision.abort();
@@ -507,6 +553,8 @@ mod tests {
             ("API_PORT", "http"),
             ("SOLANA_COMMITMENT", "max"),
             ("DATABASE_POOL_SIZE", "1"),
+            ("MAX_SLIPPAGE_BPS", "5000"),
+            ("MAX_OPERATION_USD", "all"),
         ] {
             assert!(config(&[("API_KEYS", KEYS), (name, value)]).is_err());
         }
@@ -571,7 +619,10 @@ mod tests {
         let off = config(&[("API_KEYS", KEYS), ("DRY_RUN", "false")]).unwrap();
 
         assert!(ApiServer::new(on).unwrap().state().dry_run);
-        assert!(!ApiServer::new(off).unwrap().state().dry_run);
+        // Nothing executes without a wallet, and somewhere to save the operations
+        assert!(!off.api_config.dry_run);
+        let error = ApiServer::new(off).err().unwrap();
+        assert!(error.to_string().contains("DATABASE_URL"));
     }
 
     #[tokio::test]
@@ -588,6 +639,8 @@ mod tests {
             ("GET", "/api/v1/ws/positions"),
             ("POST", "/api/v1/strategies"),
             ("DELETE", "/api/v1/positions/abc"),
+            ("POST", "/api/v1/positions/close-all"),
+            ("GET", "/api/v1/operations"),
         ] {
             assert_eq!(
                 status(&router, method, path, None).await,

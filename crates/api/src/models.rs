@@ -1,9 +1,10 @@
 //! API request and response models.
 
-use clmm_lp_execution::prelude::{MonitoredPosition, PositionPnL};
+use clmm_lp_execution::prelude::{MonitoredPosition, Operation, OperationStatus, PositionPnL};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use uuid::Uuid;
 
 // ============================================================================
 // Position Models
@@ -18,17 +19,53 @@ pub struct OpenPositionRequest {
     pub tick_lower: i32,
     /// Upper tick of the range.
     pub tick_upper: i32,
-    /// Amount of token A to deposit.
+    /// Maximum amount of token A to deposit, in its smallest unit.
     pub amount_a: u64,
-    /// Amount of token B to deposit.
+    /// Maximum amount of token B to deposit, in its smallest unit.
     pub amount_b: u64,
     /// Slippage tolerance in basis points.
     #[serde(default = "default_slippage")]
     pub slippage_tolerance_bps: u16,
+    /// Identifier for the operation, chosen by the client. Repeating a request with
+    /// the same one does not repeat the operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub operation_id: Option<Uuid>,
 }
 
+/// Slippage of the operations without one, in basis points.
+pub(crate) const DEFAULT_SLIPPAGE_BPS: u16 = 50;
+
 fn default_slippage() -> u16 {
-    50
+    DEFAULT_SLIPPAGE_BPS
+}
+
+/// Request to add liquidity to a position.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct IncreaseRequest {
+    /// Maximum amount of token A to deposit, in its smallest unit.
+    pub amount_a: u64,
+    /// Maximum amount of token B to deposit, in its smallest unit.
+    pub amount_b: u64,
+    /// Slippage tolerance in basis points.
+    #[serde(default = "default_slippage")]
+    pub slippage_tolerance_bps: u16,
+    /// Identifier for the operation, chosen by the client. Repeating a request with
+    /// the same one does not repeat the operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub operation_id: Option<Uuid>,
+}
+
+/// Request to remove part of the liquidity of a position.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DecreaseRequest {
+    /// Percentage of the liquidity (50 is half of it).
+    #[schema(value_type = String)]
+    pub liquidity_pct: Decimal,
+    /// Slippage tolerance in basis points.
+    #[serde(default = "default_slippage")]
+    pub slippage_tolerance_bps: u16,
 }
 
 /// Request to rebalance a position.
@@ -41,6 +78,118 @@ pub struct RebalanceRequest {
     /// Slippage tolerance in basis points.
     #[serde(default = "default_slippage")]
     pub slippage_tolerance_bps: u16,
+}
+
+/// Answer to a request that changes a position.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ActionResponse {
+    /// What happened.
+    pub message: String,
+    /// Operation that was started. Missing in dry run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<OperationResponse>,
+}
+
+/// Position that could not be closed.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CloseFailure {
+    /// Position address.
+    pub position_address: String,
+    /// Reason.
+    pub error: String,
+}
+
+/// Answer to the request to close every position.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CloseAllResponse {
+    /// What happened.
+    pub message: String,
+    /// Operations that were started. Empty in dry run.
+    pub operations: Vec<OperationResponse>,
+    /// Positions that could not be closed. The request can be repeated.
+    pub failed: Vec<CloseFailure>,
+}
+
+/// A change of a position. It can need several transactions.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OperationResponse {
+    /// Identifier.
+    pub id: String,
+    /// Kind: open, increase, decrease, collect, close or rebalance.
+    pub kind: String,
+    /// Status: running, done or failed.
+    pub status: String,
+    /// Next transaction, if it is running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    /// Who asked for it, and why.
+    pub reason: String,
+    /// Pool address.
+    pub pool_address: String,
+    /// Position that is changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_address: Option<String>,
+    /// Position that is opened. It exists once the operation is done.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_position_address: Option<String>,
+    /// Token A that went to the wallet, or left it if negative, in its smallest unit.
+    pub amount_a: String,
+    /// Token B that went to the wallet, or left it if negative, in its smallest unit.
+    pub amount_b: String,
+    /// Fees of the transactions, in lamports.
+    pub fee_lamports: u64,
+    /// Maximum slippage of each transaction, in basis points.
+    pub slippage_tolerance_bps: u16,
+    /// Signatures of the confirmed transactions.
+    pub signatures: Vec<String>,
+    /// Failed attempts of the current step.
+    pub attempts: u32,
+    /// Time of the next attempt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub retry_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Last error. If it failed, it says where the tokens are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Creation time.
+    #[schema(value_type = String)]
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    /// Time of the last change.
+    #[schema(value_type = String)]
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<&Operation> for OperationResponse {
+    fn from(operation: &Operation) -> Self {
+        let running = operation.status == OperationStatus::Running;
+        Self {
+            id: operation.id.to_string(),
+            kind: operation.request.kind().to_string(),
+            status: operation.status.as_str().to_string(),
+            step: running.then(|| format!("{:?}", operation.step).to_lowercase()),
+            reason: operation.reason.clone(),
+            pool_address: operation.pool.to_string(),
+            position_address: operation.request.position().map(|p| p.to_string()),
+            new_position_address: operation.new_position.map(|p| p.to_string()),
+            amount_a: operation.amount_a.to_string(),
+            amount_b: operation.amount_b.to_string(),
+            fee_lamports: operation.fee_lamports,
+            slippage_tolerance_bps: operation.slippage_bps,
+            signatures: operation.signatures.clone(),
+            attempts: operation.attempts,
+            retry_at: operation.retry_at,
+            error: operation.error.clone(),
+            created_at: operation.created_at,
+            updated_at: operation.updated_at,
+        }
+    }
+}
+
+/// List operations response.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ListOperationsResponse {
+    /// Last operations, newest first.
+    pub operations: Vec<OperationResponse>,
 }
 
 /// Position response.
@@ -340,9 +489,9 @@ pub struct StrategyPerformanceResponse {
     /// Mean IL percentage (-5 is a 5% loss).
     #[schema(value_type = String)]
     pub total_il_pct: Decimal,
-    /// Rebalances since the server started.
+    /// Rebalances done in its pool.
     pub rebalance_count: u32,
-    /// Transaction costs since the server started, in lamports.
+    /// Fees of the transactions in its pool, in lamports.
     pub total_tx_costs_lamports: u64,
 }
 

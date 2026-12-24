@@ -33,6 +33,8 @@ pub struct TrackingConfig {
     pub discord_webhook_url: Option<String>,
     /// Generic webhook.
     pub webhook_url: Option<String>,
+    /// WebSocket endpoint of Solana. By default, the one of the RPC.
+    pub websocket_url: Option<String>,
 }
 
 impl fmt::Debug for TrackingConfig {
@@ -44,6 +46,7 @@ impl fmt::Debug for TrackingConfig {
             .field("telegram", &self.telegram.is_some())
             .field("discord", &self.discord_webhook_url.is_some())
             .field("webhook", &self.webhook_url.is_some())
+            .field("websocket_url", &self.websocket_url.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -63,13 +66,8 @@ impl PriceSource for JupiterPrices {
     }
 }
 
-/// Builds the monitor, sending its events to the WebSocket channels.
-pub(crate) fn build_monitor(
-    provider: Arc<RpcProvider>,
-    config: &TrackingConfig,
-    positions: broadcast::Sender<PositionUpdate>,
-    alerts: broadcast::Sender<AlertUpdate>,
-) -> PositionMonitor {
+/// Creates the source of USD prices.
+pub(crate) fn jupiter(config: &TrackingConfig) -> Arc<dyn PriceSource> {
     let mut jupiter = match &config.jupiter_api_key {
         Some(key) => JupiterProvider::with_api_key(key.clone()),
         None => JupiterProvider::new(),
@@ -77,10 +75,20 @@ pub(crate) fn build_monitor(
     if let Some(url) = &config.jupiter_api_url {
         jupiter = jupiter.with_base_url(url.clone());
     }
+    Arc::new(JupiterPrices(jupiter))
+}
 
+/// Builds the monitor, sending its events to the WebSocket channels.
+pub(crate) fn build_monitor(
+    provider: Arc<RpcProvider>,
+    prices: Arc<dyn PriceSource>,
+    config: &TrackingConfig,
+    positions: broadcast::Sender<PositionUpdate>,
+    alerts: broadcast::Sender<AlertUpdate>,
+) -> PositionMonitor {
     let mut monitor = PositionMonitor::new(provider, config.monitor.clone())
         .with_wallets(config.wallets.clone())
-        .with_prices(Arc::new(JupiterPrices(jupiter)))
+        .with_prices(prices)
         .with_event_callback(move |event| {
             // Sending only fails when nobody is listening
             match event {

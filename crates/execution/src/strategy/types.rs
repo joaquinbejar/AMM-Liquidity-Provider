@@ -1,7 +1,5 @@
 //! Strategy decision types.
 
-use rust_decimal::Decimal;
-
 /// Decision made by the strategy engine.
 #[derive(Debug, Clone)]
 pub enum Decision {
@@ -16,16 +14,6 @@ pub enum Decision {
     },
     /// Close the position.
     Close,
-    /// Increase liquidity.
-    IncreaseLiquidity {
-        /// Amount to add.
-        amount: Decimal,
-    },
-    /// Decrease liquidity.
-    DecreaseLiquidity {
-        /// Amount to remove.
-        amount: Decimal,
-    },
     /// Collect fees.
     CollectFees,
 }
@@ -46,8 +34,6 @@ impl Decision {
                 )
             }
             Self::Close => "Close position".to_string(),
-            Self::IncreaseLiquidity { amount } => format!("Increase liquidity by {}", amount),
-            Self::DecreaseLiquidity { amount } => format!("Decrease liquidity by {}", amount),
             Self::CollectFees => "Collect accumulated fees".to_string(),
         }
     }

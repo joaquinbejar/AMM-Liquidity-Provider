@@ -1,12 +1,14 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router'
-import { Plus, RefreshCw } from 'lucide-react'
+import { Plus, RefreshCw, X } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
+import { ConfirmButton } from '@/components/ui/confirm-button'
 import { OpenPositionForm } from '@/components/PositionForms'
 import { QueryMessage } from '@/components/QueryMessage'
-import { getPositions } from '@/lib/api'
+import { useAction } from '@/hooks/use-action'
+import { closeAllPositions, getPositions } from '@/lib/api'
 import { formatUSD, formatPercent, shortenAddress } from '@/lib/utils'
 
 export default function Positions() {
@@ -16,6 +18,12 @@ export default function Positions() {
     queryKey: ['positions'],
     queryFn: getPositions,
     refetchInterval: 30000,
+  })
+
+  const closeAll = useAction(closeAllPositions, {
+    refresh: ['positions', 'strategies', 'strategy', 'operations'],
+    message: ({ message, failed }) =>
+      [message, ...failed.map((f) => `${shortenAddress(f.position_address)}: ${f.error}`)].join('. '),
   })
 
   const positions = data?.positions || []
@@ -29,6 +37,18 @@ export default function Positions() {
             <RefreshCw className="h-4 w-4 mr-2" />
             Refresh
           </Button>
+          {positions.length > 0 && (
+            <ConfirmButton
+              variant="destructive"
+              size="sm"
+              question="Stop every strategy, and close every position?"
+              onConfirm={() => closeAll.mutate(undefined)}
+              disabled={closeAll.isPending}
+            >
+              <X className="h-4 w-4 mr-2" />
+              {closeAll.isPending ? 'Closing...' : 'Close All'}
+            </ConfirmButton>
+          )}
           <Button size="sm" onClick={() => setOpening(true)}>
             <Plus className="h-4 w-4 mr-2" />
             Open Position

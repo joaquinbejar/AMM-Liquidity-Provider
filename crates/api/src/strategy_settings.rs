@@ -1,7 +1,10 @@
 //! Meaning of the strategy settings, for the executor and for the simulations.
 
 use crate::error::ApiError;
-use crate::models::{CreateStrategyRequest, StrategyParameters, StrategyType};
+use crate::models::{
+    CreateStrategyRequest, DEFAULT_SLIPPAGE_BPS, StrategyParameters, StrategyType,
+};
+use crate::state::ExecutionConfig;
 use clmm_lp_execution::prelude::{DecisionConfig, ExecutorConfig, RebalanceRule};
 use clmm_lp_optimization::prelude::StrategyChoice;
 use clmm_lp_simulation::prelude::{
@@ -36,14 +39,19 @@ impl CreateStrategyRequest {
 
     /// Configuration of the executor.
     #[must_use]
-    pub fn executor_config(&self, server_dry_run: bool) -> ExecutorConfig {
+    pub fn executor_config(
+        &self,
+        server_dry_run: bool,
+        execution: &ExecutionConfig,
+    ) -> ExecutorConfig {
         ExecutorConfig {
             eval_interval_secs: self.parameters.eval_interval_secs.unwrap_or(300),
             auto_execute: self.auto_execute,
-            require_confirmation: !self.auto_execute,
-            max_slippage_pct: Decimal::new(5, 3), // 0.5%
+            slippage_bps: DEFAULT_SLIPPAGE_BPS.min(execution.limits.max_slippage_bps),
+            max_priority_fee_lamports: execution.max_priority_fee_lamports,
             // The server wide dry run always wins over the strategy setting
             dry_run: server_dry_run || self.dry_run,
+            ..ExecutorConfig::default()
         }
     }
 
@@ -216,9 +224,10 @@ pub(crate) mod tests {
     fn the_server_dry_run_wins() {
         let mut settings = settings(StrategyType::StaticRange);
         settings.dry_run = false;
+        let execution = ExecutionConfig::default();
 
-        assert!(settings.executor_config(true).dry_run);
-        assert!(!settings.executor_config(false).dry_run);
+        assert!(settings.executor_config(true, &execution).dry_run);
+        assert!(!settings.executor_config(false, &execution).dry_run);
     }
 
     #[test]

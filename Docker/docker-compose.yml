@@ -46,6 +46,7 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:-clmm_user}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-clmm_lp}
       SOLANA_RPC_URL: ${SOLANA_RPC_URL:-https://api.mainnet-beta.solana.com}
       SOLANA_RPC_BACKUP_URLS: ${SOLANA_RPC_BACKUP_URLS:-}
+      SOLANA_WS_URL: ${SOLANA_WS_URL:-}
       # The API does not start unless one of these two is set
       JWT_SECRET: ${JWT_SECRET:-}
       API_KEYS: ${API_KEYS:-}
