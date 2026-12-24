@@ -7,7 +7,9 @@ use super::{
     BaselineRepository, PoolRepository, PriceRepository, SimulationRepository, StrategyRepository,
 };
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Database connection wrapper for repositories.
 ///
@@ -41,7 +43,22 @@ impl Database {
     /// let db = Database::connect("postgres://user:pass@localhost/mydb").await?;
     /// ```
     pub async fn connect(database_url: &str) -> Result<Self, sqlx::Error> {
-        let pool = PgPool::connect(database_url).await?;
+        Self::connect_with(database_url, 10).await
+    }
+
+    /// Creates a new database connection with a maximum number of connections.
+    ///
+    /// # Errors
+    /// Returns an error if the connection fails.
+    pub async fn connect_with(
+        database_url: &str,
+        max_connections: u32,
+    ) -> Result<Self, sqlx::Error> {
+        let pool = PgPoolOptions::new()
+            .max_connections(max_connections)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect(database_url)
+            .await?;
         Ok(Self::new(pool))
     }
 

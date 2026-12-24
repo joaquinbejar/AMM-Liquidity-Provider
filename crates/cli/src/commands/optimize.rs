@@ -1,13 +1,15 @@
 //! Search of the best range and strategy for a pool.
 
-use super::pool_market::{Costs, PoolMarket, to_decimal};
+use super::{CostArgs, load_market};
 use crate::output::{OptimizationReport, RangeRow, StrategyRow, write_report};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
+use clmm_lp_data::prelude::PoolMarket;
 use clmm_lp_domain::prelude::{Price, PriceRange};
 use clmm_lp_optimization::prelude::*;
 use clmm_lp_simulation::prelude::*;
 use rust_decimal::Decimal;
+use rust_decimal::prelude::FromPrimitive;
 use std::path::PathBuf;
 
 /// Arguments for the optimize command.
@@ -47,7 +49,7 @@ pub struct OptimizeArgs {
 
     /// Costs of the rebalances
     #[command(flatten)]
-    pub costs: Costs,
+    pub costs: CostArgs,
 
     /// Also save the report to a file: .json, .csv, .html or .md
     #[arg(short, long)]
@@ -83,7 +85,7 @@ impl ObjectiveArg {
 
 /// Runs the optimize command.
 pub async fn run_optimize(args: OptimizeArgs) -> Result<()> {
-    let market = PoolMarket::load(&args.pool, args.days).await?;
+    let market = load_market(&args.pool, args.days * 24).await?;
     println!("Simulating {} price paths...", args.iterations);
     let report = optimize(&args, &market)?;
     write_report(&report, &report.document(), args.output.as_deref())
@@ -109,7 +111,7 @@ fn optimize(args: &OptimizeArgs, pool: &PoolMarket) -> Result<OptimizationReport
     };
     // The optimizers set the range
     let any_range = PriceRange::new(Price::new(pool.price), Price::new(pool.price));
-    let config = pool.config(args.capital, any_range, args.costs);
+    let config = pool.config(args.capital, any_range, args.costs.into());
 
     let ranges = RangeOptimizer::default().optimize(&market, &config, &*objective)?;
     let Some(best) = ranges.first() else {
@@ -118,7 +120,7 @@ fn optimize(args: &OptimizeArgs, pool: &PoolMarket) -> Result<OptimizationReport
     let strategies =
         ParameterOptimizer::default().optimize(&market, &config, best.width, &*objective)?;
 
-    let mut assumptions = pool.assumptions(args.costs);
+    let mut assumptions = pool.assumptions(args.costs.into());
     assumptions.push(format!(
         "The price moves at random with the volatility of the last {} days, without trend. \
          The volume is always the mean of those days.",
@@ -130,7 +132,7 @@ fn optimize(args: &OptimizeArgs, pool: &PoolMarket) -> Result<OptimizationReport
         symbol_a: pool.symbol_a.clone(),
         symbol_b: pool.symbol_b.clone(),
         current_price: pool.price,
-        volatility: to_decimal(volatility)?,
+        volatility: Decimal::from_f64(volatility).context("Invalid volatility")?,
         hourly_volume,
         capital: args.capital,
         horizon_days: args.horizon,

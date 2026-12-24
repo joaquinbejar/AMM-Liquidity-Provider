@@ -16,6 +16,9 @@ pub use crate::cache::{
     Cache, CacheEntry, CacheKeyBuilder, CachedProvider, FileCache, MemoryCache,
 };
 
+// Pool market
+pub use crate::pool_market::{Costs, HOUR, PoolMarket, annual_volatility};
+
 // Pool state
 pub use crate::pool_state::{PoolStateHistory, PoolStateSnapshot};
 
@@ -23,7 +26,8 @@ pub use crate::pool_state::{PoolStateHistory, PoolStateSnapshot};
 pub use crate::providers::csv_provider::write_candles_to_csv;
 pub use crate::providers::{
     BirdeyeProvider, CsvProvider, GeckoTerminalProvider, JupiterProvider, MockMarketDataProvider,
-    PoolCandle, PoolHistory,
+    OrcaPool, OrcaPoolPeriods, OrcaPoolStats, OrcaPoolsProvider, OrcaToken, PoolCandle,
+    PoolHistory,
 };
 
 // Database repositories

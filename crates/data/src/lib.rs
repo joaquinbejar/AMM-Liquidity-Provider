@@ -5,6 +5,8 @@ pub mod prelude;
 
 /// Caching layer for market data.
 pub mod cache;
+/// Real conditions of a pool, for the simulations.
+pub mod pool_market;
 /// Historical pool state structures.
 pub mod pool_state;
 /// Data providers.

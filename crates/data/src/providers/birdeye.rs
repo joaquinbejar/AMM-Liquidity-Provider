@@ -28,6 +28,7 @@ struct BirdeyeCandle {
     h: f64,
     l: f64,
     c: f64,
+    /// Volume in units of the token, not in USD.
     v: f64,
     #[serde(rename = "unixTime")]
     unix_time: u64,
@@ -122,14 +123,8 @@ impl MarketDataProvider for BirdeyeProvider {
                 let low = Decimal::from_f64(item.l).unwrap_or(Decimal::ZERO);
                 let close = Decimal::from_f64(item.c).unwrap_or(Decimal::ZERO);
 
-                let vol_usd = Decimal::from_f64(item.v).unwrap_or(Decimal::ZERO);
-                let vol_token = if close.is_zero() {
-                    Decimal::ZERO
-                } else {
-                    vol_usd / close
-                };
-
-                let vol_amount = Amount::from_decimal(vol_token, token_a.decimals)
+                let volume = Decimal::from_f64(item.v).unwrap_or(Decimal::ZERO);
+                let vol_amount = Amount::from_decimal(volume, token_a.decimals)
                     .context("Birdeye returned an invalid volume")?;
 
                 Ok(PriceCandle {

@@ -1,9 +1,10 @@
 //! Backtest of a strategy over the real history of a pool.
 
-use super::pool_market::{Costs, PoolMarket};
+use super::{CostArgs, load_market};
 use crate::output::{BacktestReport, write_report};
 use anyhow::{Result, bail};
 use clap::ValueEnum;
+use clmm_lp_data::prelude::PoolMarket;
 use clmm_lp_domain::prelude::{Price, PriceRange};
 use clmm_lp_optimization::prelude::StrategyChoice;
 use clmm_lp_simulation::prelude::*;
@@ -51,7 +52,7 @@ pub struct BacktestArgs {
 
     /// Costs of the rebalances
     #[command(flatten)]
-    pub costs: Costs,
+    pub costs: CostArgs,
 
     /// Also save the report to a file: .json, .csv, .html or .md
     #[arg(short, long)]
@@ -93,7 +94,7 @@ pub async fn run_backtest(args: BacktestArgs) -> Result<()> {
     if args.lower <= Decimal::ZERO || args.lower >= args.upper {
         bail!("--lower must be positive and less than --upper");
     }
-    let market = PoolMarket::load(&args.pool, args.days).await?;
+    let market = load_market(&args.pool, args.days * 24).await?;
     let report = backtest(&args, &market)?;
     write_report(&report, &report.document(), args.output.as_deref())
 }
@@ -104,9 +105,9 @@ fn backtest(args: &BacktestArgs, market: &PoolMarket) -> Result<BacktestReport> 
     let strategy = args.strategy();
 
     let summary = simulate(
-        &market.config(args.capital, range, args.costs),
-        &market.prices,
-        &HistoricalVolume(market.volumes.clone()),
+        &market.config(args.capital, range, args.costs.into()),
+        &market.prices(),
+        &market.volume(),
         &market.liquidity,
         &*strategy.build(width),
     )?
@@ -135,6 +136,6 @@ fn backtest(args: &BacktestArgs, market: &PoolMarket) -> Result<BacktestReport> 
         rebalances: summary.rebalance_count,
         rebalance_cost: summary.total_rebalance_cost,
         sharpe_ratio: summary.to_result().sharpe_ratio(Decimal::ZERO),
-        assumptions: market.assumptions(args.costs),
+        assumptions: market.assumptions(args.costs.into()),
     })
 }

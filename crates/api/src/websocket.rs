@@ -10,110 +10,71 @@ use axum::{
     response::Response,
 };
 use futures::{SinkExt, StreamExt};
-use tracing::{debug, error, info};
+use serde::Serialize;
+use std::time::Duration;
+use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::time::interval;
+use tracing::{debug, info, warn};
+
+/// Time between pings. Proxies close connections that say nothing.
+const PING_INTERVAL: Duration = Duration::from_secs(30);
 
 /// WebSocket handler for position updates.
 pub async fn positions_ws(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+    let updates = state.subscribe_positions();
     ws.protocols([WS_PROTOCOL])
-        .on_upgrade(|socket| handle_positions_ws(socket, state))
-}
-
-/// Handles position WebSocket connection.
-async fn handle_positions_ws(socket: WebSocket, state: AppState) {
-    let (mut sender, mut receiver) = socket.split();
-
-    // Subscribe to position updates
-    let mut rx = state.subscribe_positions();
-
-    info!("Position WebSocket client connected");
-
-    // Spawn task to forward updates to client
-    let send_task = tokio::spawn(async move {
-        while let Ok(update) = rx.recv().await {
-            let msg = serde_json::to_string(&update).unwrap_or_default();
-            if sender.send(Message::Text(msg.into())).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // Handle incoming messages (ping/pong, close)
-    let recv_task = tokio::spawn(async move {
-        while let Some(msg) = receiver.next().await {
-            match msg {
-                Ok(Message::Ping(_data)) => {
-                    debug!("Received ping");
-                    // Pong is handled automatically by axum
-                }
-                Ok(Message::Close(_)) => {
-                    debug!("Client closed connection");
-                    break;
-                }
-                Err(e) => {
-                    error!(error = %e, "WebSocket error");
-                    break;
-                }
-                _ => {}
-            }
-        }
-    });
-
-    // Wait for either task to complete
-    tokio::select! {
-        _ = send_task => {},
-        _ = recv_task => {},
-    }
-
-    info!("Position WebSocket client disconnected");
+        .on_upgrade(|socket| forward(socket, updates, "positions"))
 }
 
 /// WebSocket handler for alert updates.
 pub async fn alerts_ws(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+    let alerts = state.subscribe_alerts();
     ws.protocols([WS_PROTOCOL])
-        .on_upgrade(|socket| handle_alerts_ws(socket, state))
+        .on_upgrade(|socket| forward(socket, alerts, "alerts"))
 }
 
-/// Handles alerts WebSocket connection.
-async fn handle_alerts_ws(socket: WebSocket, state: AppState) {
+/// Sends every update to the client, until one of the two leaves.
+async fn forward<T: Clone + Serialize>(
+    socket: WebSocket,
+    mut updates: broadcast::Receiver<T>,
+    channel: &'static str,
+) {
+    info!(channel, "WebSocket client connected");
     let (mut sender, mut receiver) = socket.split();
+    let mut pings = interval(PING_INTERVAL);
 
-    // Subscribe to alert updates
-    let mut rx = state.subscribe_alerts();
-
-    info!("Alerts WebSocket client connected");
-
-    // Spawn task to forward alerts to client
-    let send_task = tokio::spawn(async move {
-        while let Ok(alert) = rx.recv().await {
-            let msg = serde_json::to_string(&alert).unwrap_or_default();
-            if sender.send(Message::Text(msg.into())).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // Handle incoming messages
-    let recv_task = tokio::spawn(async move {
-        while let Some(msg) = receiver.next().await {
-            match msg {
-                Ok(Message::Close(_)) => {
-                    debug!("Client closed connection");
+    loop {
+        let message = tokio::select! {
+            update = updates.recv() => match update {
+                Ok(update) => match serde_json::to_string(&update) {
+                    Ok(text) => Message::Text(text.into()),
+                    Err(e) => {
+                        warn!(channel, error = %e, "Cannot serialize an update");
+                        continue;
+                    }
+                },
+                // A slow client loses the oldest updates, not the connection
+                Err(RecvError::Lagged(lost)) => {
+                    warn!(channel, lost, "WebSocket client is too slow");
+                    continue;
+                }
+                Err(RecvError::Closed) => break,
+            },
+            _ = pings.tick() => Message::Ping(Vec::new().into()),
+            // Pings are answered by axum. Anything else from the client is ignored
+            received = receiver.next() => match received {
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => {
+                    debug!(channel, error = %e, "WebSocket error");
                     break;
                 }
-                Err(e) => {
-                    error!(error = %e, "WebSocket error");
-                    break;
-                }
-                _ => {}
-            }
+            },
+        };
+        if sender.send(message).await.is_err() {
+            break;
         }
-    });
-
-    // Wait for either task to complete
-    tokio::select! {
-        _ = send_task => {},
-        _ = recv_task => {},
     }
 
-    info!("Alerts WebSocket client disconnected");
+    info!(channel, "WebSocket client disconnected");
 }

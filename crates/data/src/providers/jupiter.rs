@@ -4,7 +4,7 @@
 //! for fetching token prices on Solana.
 
 use crate::MarketDataProvider;
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use clmm_lp_domain::entities::price_candle::PriceCandle;
 use clmm_lp_domain::entities::token::Token;
@@ -172,29 +172,14 @@ impl JupiterProvider {
         end_time: u64,
         resolution: u64,
     ) -> Result<Vec<PriceCandle>> {
+        let timestamps = candle_times(start_time, end_time, resolution)?;
         let current_price = self.get_price(mint_address).await?;
+        let token_a = Token::new(mint_address, "UNKNOWN", 9, "Unknown Token");
+        let token_b = Token::new("", "USD", 6, "US Dollar");
 
-        let mut candles = Vec::new();
-        let mut timestamp = start_time;
-
-        while timestamp <= end_time {
-            // Create synthetic candle with current price (no historical data)
-            let candle = PriceCandle {
-                token_a: Token::new(mint_address, "UNKNOWN", 9, "Unknown Token"),
-                token_b: Token::new("", "USD", 6, "US Dollar"),
-                start_timestamp: timestamp,
-                duration_seconds: resolution,
-                open: Price::new(current_price),
-                high: Price::new(current_price),
-                low: Price::new(current_price),
-                close: Price::new(current_price),
-                volume_token_a: Amount::new(U256::zero(), 6),
-            };
-            candles.push(candle);
-            timestamp += resolution;
-        }
-
-        Ok(candles)
+        Ok(timestamps
+            .map(|timestamp| flat_candle(&token_a, &token_b, timestamp, resolution, current_price))
+            .collect())
     }
 }
 
@@ -218,47 +203,51 @@ impl MarketDataProvider for JupiterProvider {
         end_time: u64,
         resolution: u64,
     ) -> Result<Vec<PriceCandle>> {
-        // Get current prices for both tokens
-        let prices = self
-            .get_prices(&[token_a.mint_address.clone(), token_b.mint_address.clone()])
+        let timestamps = candle_times(start_time, end_time, resolution)?;
+        let price = self
+            .get_price_ratio(&token_a.mint_address, &token_b.mint_address)
             .await?;
 
-        let price_a = prices
-            .get(&token_a.mint_address)
-            .ok_or_else(|| anyhow!("Price not found for {}", token_a.symbol))?;
+        Ok(timestamps
+            .map(|timestamp| flat_candle(token_a, token_b, timestamp, resolution, price))
+            .collect())
+    }
+}
 
-        let price_b = prices
-            .get(&token_b.mint_address)
-            .ok_or_else(|| anyhow!("Price not found for {}", token_b.symbol))?;
+/// Synthetic candles allowed per request.
+const MAX_CANDLES: u64 = 100_000;
 
-        // Calculate price ratio (A in terms of B)
-        let price_ratio = if price_b.is_zero() {
-            Decimal::ONE
-        } else {
-            *price_a / *price_b
-        };
+/// Start times of the candles of a period.
+fn candle_times(start: u64, end: u64, resolution: u64) -> Result<impl Iterator<Item = u64>> {
+    if resolution == 0 {
+        bail!("The resolution must be positive");
+    }
+    if end.saturating_sub(start) / resolution >= MAX_CANDLES {
+        bail!("The period has more than {MAX_CANDLES} candles");
+    }
+    let step = usize::try_from(resolution)?;
+    Ok((start..=end).step_by(step))
+}
 
-        // Generate synthetic candles
-        let mut candles = Vec::new();
-        let mut timestamp = start_time;
-
-        while timestamp <= end_time {
-            let candle = PriceCandle {
-                token_a: token_a.clone(),
-                token_b: token_b.clone(),
-                start_timestamp: timestamp,
-                duration_seconds: resolution,
-                open: Price::new(price_ratio),
-                high: Price::new(price_ratio),
-                low: Price::new(price_ratio),
-                close: Price::new(price_ratio),
-                volume_token_a: Amount::new(U256::zero(), 6),
-            };
-            candles.push(candle);
-            timestamp += resolution;
-        }
-
-        Ok(candles)
+/// A candle that always has the same price, and no volume.
+fn flat_candle(
+    token_a: &Token,
+    token_b: &Token,
+    start_timestamp: u64,
+    duration_seconds: u64,
+    price: Decimal,
+) -> PriceCandle {
+    let price = Price::new(price);
+    PriceCandle {
+        token_a: token_a.clone(),
+        token_b: token_b.clone(),
+        start_timestamp,
+        duration_seconds,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        volume_token_a: Amount::new(U256::zero(), token_a.decimals),
     }
 }
 
@@ -297,6 +286,14 @@ mod tests {
         assert_eq!(prices.len(), 1);
         assert_eq!(prices[known_mints::SOL].to_string(), "59.62");
         assert!(parse_prices("<html>").is_err());
+    }
+
+    #[test]
+    fn candle_periods_are_bounded() {
+        assert_eq!(candle_times(0, 120, 60).unwrap().count(), 3);
+        assert_eq!(candle_times(60, 0, 60).unwrap().count(), 0);
+        assert!(candle_times(0, 120, 0).is_err());
+        assert!(candle_times(0, u64::MAX, 1).is_err());
     }
 
     #[test]

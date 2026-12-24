@@ -13,9 +13,11 @@ use axum::{
     http::{HeaderName, HeaderValue, Method, header},
     middleware,
 };
+use clmm_lp_data::prelude::Database;
 use clmm_lp_execution::prelude::MonitorConfig;
 use clmm_lp_protocols::prelude::RpcConfig;
 use rust_decimal::Decimal;
+use std::fmt;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::time::Duration;
@@ -29,6 +31,23 @@ use tracing::{info, warn};
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
+/// Connection to PostgreSQL.
+#[derive(Clone)]
+pub struct DatabaseConfig {
+    /// URL, with the password.
+    pub url: String,
+    /// Maximum number of connections.
+    pub pool_size: u32,
+}
+
+impl fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("pool_size", &self.pool_size)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Server configuration.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -38,6 +57,8 @@ pub struct ServerConfig {
     pub port: u16,
     /// RPC configuration.
     pub rpc_config: RpcConfig,
+    /// Database. Without one, the strategies are lost when the server stops.
+    pub database: Option<DatabaseConfig>,
     /// API configuration.
     pub api_config: ApiConfig,
 }
@@ -48,6 +69,7 @@ impl Default for ServerConfig {
             host: "127.0.0.1".to_string(),
             port: 8080,
             rpc_config: RpcConfig::default(),
+            database: None,
             api_config: ApiConfig::default(),
         }
     }
@@ -77,6 +99,11 @@ impl ServerConfig {
         }
         rpc_config.fallback_urls = parse_list(get("SOLANA_RPC_BACKUP_URLS"));
 
+        let pool_size = parse_var(&get, "DATABASE_POOL_SIZE", 10)?;
+        // The leader lock always takes one of them
+        anyhow::ensure!(pool_size >= 2, "DATABASE_POOL_SIZE must be 2 at least");
+        let database = get("DATABASE_URL").map(|url| DatabaseConfig { url, pool_size });
+
         let auth = AuthConfig {
             jwt_secret: get("JWT_SECRET"),
             api_keys: AuthConfig::parse_api_keys(&get("API_KEYS").unwrap_or_default())?,
@@ -89,6 +116,7 @@ impl ServerConfig {
             host: get("API_HOST").unwrap_or(default.host),
             port: parse_var(&get, "API_PORT", default.port)?,
             rpc_config,
+            database,
             api_config: ApiConfig {
                 auth,
                 cors_origins: parse_list(get("API_CORS_ORIGINS")),
@@ -199,13 +227,52 @@ pub struct ApiServer {
 }
 
 impl ApiServer {
-    /// Creates a new API server.
+    /// Creates a new API server that keeps the strategies in memory.
     ///
     /// # Errors
-    /// Returns an error if the authentication configuration is not safe.
+    /// Returns an error if the authentication configuration is not safe, or if
+    /// there is a database: use [`Self::connect`].
     pub fn new(config: ServerConfig) -> anyhow::Result<Self> {
+        anyhow::ensure!(config.database.is_none(), "The database is not connected");
+        Self::with_database(config, None)
+    }
+
+    /// Creates a new API server, connected to its database if there is one. It
+    /// also updates the tables.
+    ///
+    /// # Errors
+    /// Returns an error if the authentication configuration is not safe, or if
+    /// the database is not available.
+    pub async fn connect(config: ServerConfig) -> anyhow::Result<Self> {
+        let database = match &config.database {
+            Some(settings) => {
+                let database = Database::connect_with(&settings.url, settings.pool_size)
+                    .await
+                    .context("Cannot connect to the database")?;
+                database
+                    .migrate()
+                    .await
+                    .context("Cannot update the database tables")?;
+                Some(database)
+            }
+            None => {
+                warn!(
+                    "DATABASE_URL is not set: strategies are lost on restart, \
+                     and there must be only one replica"
+                );
+                None
+            }
+        };
+        Self::with_database(config, database)
+    }
+
+    fn with_database(config: ServerConfig, database: Option<Database>) -> anyhow::Result<Self> {
         config.api_config.auth.validate()?;
-        let state = AppState::new(config.rpc_config.clone(), config.api_config.clone());
+        let state = AppState::new(
+            config.rpc_config.clone(),
+            config.api_config.clone(),
+            database,
+        );
         Ok(Self { config, state })
     }
 
@@ -230,7 +297,10 @@ impl ApiServer {
                 },
                 rate_limit,
             ))
-            .layer(middleware::from_fn(request_logging));
+            .layer(middleware::from_fn_with_state(
+                self.state.http_metrics.clone(),
+                request_logging,
+            ));
 
         if let Some(cors) = cors_layer(api)? {
             router = router.layer(cors);
@@ -271,6 +341,14 @@ impl ApiServer {
 
         info!(address = %listener.local_addr()?, "Starting API server");
 
+        let supervisor = self.state.supervisor.clone();
+        // Before tracking, that depends on the role of this replica
+        supervisor.sync().await;
+        let supervision = tokio::spawn({
+            let supervisor = supervisor.clone();
+            async move { supervisor.run().await }
+        });
+
         let tracking = if monitor.wallets().is_empty() {
             warn!("TRACKED_WALLETS is not set: no position will be tracked");
             None
@@ -288,6 +366,9 @@ impl ApiServer {
         if let Some(task) = tracking {
             task.abort();
         }
+        supervision.abort();
+        let _ = supervision.await;
+        supervisor.shutdown().await;
         served?;
 
         info!("API server stopped");
@@ -328,11 +409,27 @@ fn cors_layer(config: &ApiConfig) -> anyhow::Result<Option<CorsLayer>> {
     ))
 }
 
-/// Creates a shutdown signal that listens for Ctrl+C.
+/// Waits for Ctrl+C or, in Unix, for the SIGTERM of Docker and others.
 pub async fn shutdown_signal() {
-    tokio::signal::ctrl_c()
-        .await
-        .expect("Failed to install Ctrl+C handler");
+    let interrupt = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("Failed to install Ctrl+C handler");
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("Failed to install the SIGTERM handler")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = interrupt => {}
+        () = terminate => {}
+    }
     info!("Shutdown signal received");
 }
 
@@ -511,6 +608,144 @@ mod tests {
             status(&router, "GET", "/api/v1/strategies", wrong).await,
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    /// Sends a request as a trader and returns the status and the JSON answer.
+    async fn send(
+        router: &Router,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("/api/v1{path}"))
+            .header("X-API-Key", "trader-key-000000")
+            .header("Content-Type", "application/json")
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn strategies_follow_their_life_cycle() {
+        let server = ApiServer::new(config(&[("API_KEYS", KEYS)]).unwrap()).unwrap();
+        let router = server.build_router().unwrap();
+        let supervisor = &server.state().supervisor;
+        let mut settings = serde_json::json!({
+            "name": "First",
+            "pool_address": "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE",
+            "strategy_type": "threshold",
+            "parameters": {"rebalance_threshold_pct": "2.5"},
+        });
+
+        let (status, first) = send(&router, "POST", "/strategies", Some(&settings)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(first["running"], false);
+        assert_eq!(first["dry_run"], true);
+        assert_eq!(first["parameters"]["rebalance_threshold_pct"], "2.5");
+        let first = format!("/strategies/{}", first["id"].as_str().unwrap());
+
+        let start = format!("{first}/start");
+        assert_eq!(send(&router, "POST", &start, None).await.0, StatusCode::OK);
+        assert_eq!(
+            send(&router, "POST", &start, None).await.0,
+            StatusCode::CONFLICT
+        );
+        supervisor.sync().await;
+        assert_eq!(supervisor.running().await, 1);
+
+        // Two strategies must not fight for the positions of a pool
+        settings["name"] = "Second".into();
+        let (_, second) = send(&router, "POST", "/strategies", Some(&settings)).await;
+        let start = format!("/strategies/{}/start", second["id"].as_str().unwrap());
+        assert_eq!(
+            send(&router, "POST", &start, None).await.0,
+            StatusCode::CONFLICT
+        );
+
+        // Deleting also stops
+        assert_eq!(
+            send(&router, "DELETE", &first, None).await.0,
+            StatusCode::OK
+        );
+        while supervisor.running().await > 0 {
+            supervisor.sync().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            send(&router, "GET", &first, None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(send(&router, "POST", &start, None).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn wrong_requests_are_rejected() {
+        let router = router(&[("API_KEYS", KEYS)]);
+        let strategy = serde_json::json!({
+            "name": "Test", "pool_address": "pool", "strategy_type": "threshold",
+        });
+        let simulation = |start: &str, lower: i32| {
+            serde_json::json!({
+                "pool_address": "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE",
+                "tick_lower": lower, "tick_upper": 100, "initial_capital": "1000",
+                "start_date": start, "end_date": "2026-01-31",
+            })
+        };
+
+        for (path, body) in [
+            ("/strategies", strategy),
+            ("/analytics/simulate", simulation("2026-02-01", 0)),
+            ("/analytics/simulate", simulation("2020-01-01", 0)),
+            ("/analytics/simulate", simulation("2026-01-01", 100)),
+        ] {
+            let (status, answer) = send(&router, "POST", path, Some(&body)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(answer["code"], "VALIDATION_ERROR", "{body}");
+        }
+    }
+
+    #[test]
+    fn the_database_password_is_not_logged() {
+        let config = config(&[
+            ("API_KEYS", KEYS),
+            ("DATABASE_URL", "postgres://user:hunter2@host/db"),
+        ])
+        .unwrap();
+
+        assert!(!format!("{config:?}").contains("hunter2"));
+        // The strategies would be lost without a warning
+        assert!(ApiServer::new(config).is_err());
+    }
+
+    #[tokio::test]
+    async fn metrics_count_requests_by_route() {
+        let router = router(&[("API_KEYS", KEYS)]);
+        for id in ["a", "b"] {
+            send(&router, "GET", &format!("/strategies/{id}"), None).await;
+        }
+
+        let request = Request::builder()
+            .uri("/api/v1/metrics")
+            .header("X-API-Key", "reader-key-000000")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+
+        let line =
+            r#"http_requests_total{method="GET",handler="/api/v1/strategies/{id}",status="404"} 2"#;
+        assert!(text.contains(line), "{text}");
+        assert!(text.contains("clmm_positions_total 0"));
     }
 
     #[tokio::test]

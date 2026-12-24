@@ -1,32 +1,114 @@
 //! Pool handlers.
 
-use crate::error::{ApiError, ApiResult};
-use crate::models::{ListPoolsResponse, PoolResponse, PoolStateResponse};
+use crate::error::{ApiError, ApiResult, ErrorResponse};
+use crate::models::{ListPoolsResponse, PoolResponse, PoolStateResponse, TokenResponse};
 use crate::state::AppState;
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
 };
-use clmm_lp_protocols::prelude::WhirlpoolReader;
+use clmm_lp_data::prelude::{OrcaPool, OrcaToken};
+use clmm_lp_protocols::prelude::{WhirlpoolReader, WhirlpoolState};
+use rust_decimal::Decimal;
+use serde::Deserialize;
 use solana_sdk::pubkey::Pubkey;
-use std::str::FromStr;
+use tracing::warn;
+use utoipa::IntoParams;
 
-/// List available pools.
+const PROTOCOL: &str = "orca_whirlpool";
+
+/// Query of the pool list.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ListPoolsQuery {
+    /// Number of pools, up to 100. Default: 50.
+    #[param(minimum = 1, maximum = 100)]
+    limit: Option<usize>,
+}
+
+impl From<OrcaToken> for TokenResponse {
+    fn from(token: OrcaToken) -> Self {
+        Self {
+            mint: token.address,
+            symbol: Some(token.symbol),
+            decimals: token.decimals,
+        }
+    }
+}
+
+impl From<OrcaPool> for PoolResponse {
+    fn from(pool: OrcaPool) -> Self {
+        Self {
+            fee_apr_pct: percent(pool.fee_apr()),
+            address: pool.address,
+            protocol: PROTOCOL.to_string(),
+            token_a: pool.token_a.into(),
+            token_b: pool.token_b.into(),
+            current_tick: pool.tick_current_index,
+            tick_spacing: i32::from(pool.tick_spacing),
+            price: pool.price,
+            liquidity: pool.liquidity,
+            // Millionths to basis points
+            fee_rate_bps: Decimal::from(pool.fee_rate) / Decimal::ONE_HUNDRED,
+            volume_24h_usd: pool.stats.day.volume,
+            tvl_usd: pool.tvl_usdc,
+        }
+    }
+}
+
+fn percent(fraction: Option<Decimal>) -> Option<Decimal> {
+    fraction.map(|f| (f * Decimal::ONE_HUNDRED).round_dp(4))
+}
+
+/// List the pools with the most volume in the last day.
 #[utoipa::path(
     get,
     path = "/pools",
     tag = "Pools",
+    params(ListPoolsQuery),
     responses(
-        (status = 200, description = "List of pools", body = ListPoolsResponse)
+        (status = 200, description = "List of pools", body = ListPoolsResponse),
+        (status = 503, description = "Pool data not available", body = ErrorResponse)
     )
 )]
-pub async fn list_pools(State(_state): State<AppState>) -> ApiResult<Json<ListPoolsResponse>> {
-    // TODO: Implement pool discovery/listing
-    // For now, return empty list
+pub async fn list_pools(
+    State(state): State<AppState>,
+    Query(query): Query<ListPoolsQuery>,
+) -> ApiResult<Json<ListPoolsResponse>> {
+    let pools: Vec<PoolResponse> = state
+        .pools
+        .top()
+        .await?
+        .into_iter()
+        .take(query.limit.unwrap_or(50))
+        .map(PoolResponse::from)
+        .collect();
+
     Ok(Json(ListPoolsResponse {
-        pools: vec![],
-        total: 0,
+        total: pools.len(),
+        pools,
     }))
+}
+
+/// Reads a pool from the chain, and its price.
+async fn read_pool(
+    state: &AppState,
+    address: &str,
+) -> ApiResult<(WhirlpoolState, (u8, u8), Decimal)> {
+    if address.parse::<Pubkey>().is_err() {
+        return Err(ApiError::bad_request("Invalid pool address"));
+    }
+    let reader = WhirlpoolReader::new(state.provider.clone());
+    let pool = reader
+        .get_pool_state(address)
+        .await
+        .map_err(ApiError::from_chain)?;
+    let decimals = reader
+        .get_decimals(&pool)
+        .await
+        .map_err(ApiError::from_chain)?;
+    let price = pool.price_with_decimals(decimals.0, decimals.1);
+    Ok((pool, decimals, price))
 }
 
 /// Get pool details.
@@ -39,39 +121,48 @@ pub async fn list_pools(State(_state): State<AppState>) -> ApiResult<Json<ListPo
     ),
     responses(
         (status = 200, description = "Pool details", body = PoolResponse),
-        (status = 404, description = "Pool not found")
+        (status = 404, description = "Pool not found", body = ErrorResponse),
+        (status = 503, description = "RPC not available", body = ErrorResponse)
     )
 )]
 pub async fn get_pool(
     State(state): State<AppState>,
     Path(address): Path<String>,
 ) -> ApiResult<Json<PoolResponse>> {
-    let _pubkey =
-        Pubkey::from_str(&address).map_err(|_| ApiError::bad_request("Invalid pool address"))?;
+    let (chain, statistics) = tokio::join!(read_pool(&state, &address), state.pools.find(&address));
+    let (pool, decimals, price) = chain?;
+    // The chain is what matters: without the statistics there is still an answer
+    let statistics = statistics.unwrap_or_else(|e| {
+        warn!(pool = %address, error = %e, "No statistics of the pool");
+        None
+    });
+    let (symbol_a, symbol_b) = statistics
+        .as_ref()
+        .map(|s| (s.token_a.symbol.clone(), s.token_b.symbol.clone()))
+        .unzip();
 
-    let reader = WhirlpoolReader::new(state.provider.clone());
-
-    let pool_state = reader
-        .get_pool_state(&address)
-        .await
-        .map_err(|e| ApiError::not_found(format!("Pool not found: {}", e)))?;
-
-    let response = PoolResponse {
-        fee_rate_bps: pool_state.fee_rate_bps(),
-        address: pool_state.address,
-        protocol: "orca_whirlpool".to_string(),
-        token_mint_a: pool_state.token_mint_a.to_string(),
-        token_mint_b: pool_state.token_mint_b.to_string(),
-        current_tick: pool_state.tick_current,
-        tick_spacing: pool_state.tick_spacing as i32,
-        price: pool_state.price,
-        liquidity: pool_state.liquidity.to_string(),
-        volume_24h_usd: None,
-        tvl_usd: None,
-        apy_estimate: None,
-    };
-
-    Ok(Json(response))
+    Ok(Json(PoolResponse {
+        fee_rate_bps: pool.fee_rate_bps(),
+        address: pool.address,
+        protocol: PROTOCOL.to_string(),
+        token_a: TokenResponse {
+            mint: pool.token_mint_a.to_string(),
+            symbol: symbol_a,
+            decimals: decimals.0,
+        },
+        token_b: TokenResponse {
+            mint: pool.token_mint_b.to_string(),
+            symbol: symbol_b,
+            decimals: decimals.1,
+        },
+        current_tick: pool.tick_current,
+        tick_spacing: i32::from(pool.tick_spacing),
+        price,
+        liquidity: pool.liquidity.to_string(),
+        volume_24h_usd: statistics.as_ref().and_then(|s| s.stats.day.volume),
+        tvl_usd: statistics.as_ref().and_then(|s| s.tvl_usdc),
+        fee_apr_pct: percent(statistics.as_ref().and_then(OrcaPool::fee_apr)),
+    }))
 }
 
 /// Get current pool state.
@@ -84,33 +175,24 @@ pub async fn get_pool(
     ),
     responses(
         (status = 200, description = "Current pool state", body = PoolStateResponse),
-        (status = 404, description = "Pool not found")
+        (status = 404, description = "Pool not found", body = ErrorResponse),
+        (status = 503, description = "RPC not available", body = ErrorResponse)
     )
 )]
 pub async fn get_pool_state(
     State(state): State<AppState>,
     Path(address): Path<String>,
 ) -> ApiResult<Json<PoolStateResponse>> {
-    let _pubkey =
-        Pubkey::from_str(&address).map_err(|_| ApiError::bad_request("Invalid pool address"))?;
+    let (pool, _, price) = read_pool(&state, &address).await?;
 
-    let reader = WhirlpoolReader::new(state.provider.clone());
-
-    let pool_state = reader
-        .get_pool_state(&address)
-        .await
-        .map_err(|e| ApiError::not_found(format!("Pool not found: {}", e)))?;
-
-    let response = PoolStateResponse {
-        address: pool_state.address,
-        current_tick: pool_state.tick_current,
-        sqrt_price: pool_state.sqrt_price.to_string(),
-        price: pool_state.price,
-        liquidity: pool_state.liquidity.to_string(),
-        fee_growth_global_a: pool_state.fee_growth_global_a.to_string(),
-        fee_growth_global_b: pool_state.fee_growth_global_b.to_string(),
+    Ok(Json(PoolStateResponse {
+        address: pool.address,
+        current_tick: pool.tick_current,
+        sqrt_price: pool.sqrt_price.to_string(),
+        price,
+        liquidity: pool.liquidity.to_string(),
+        fee_growth_global_a: pool.fee_growth_global_a.to_string(),
+        fee_growth_global_b: pool.fee_growth_global_b.to_string(),
         timestamp: chrono::Utc::now(),
-    };
-
-    Ok(Json(response))
+    }))
 }

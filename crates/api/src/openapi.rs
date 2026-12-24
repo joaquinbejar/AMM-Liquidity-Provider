@@ -5,10 +5,9 @@
 use crate::handlers;
 use crate::models::{
     CreateStrategyRequest, HealthResponse, ListPoolsResponse, ListPositionsResponse,
-    ListStrategiesResponse, MessageResponse, MetricsResponse, OpenPositionRequest, PnLResponse,
-    PoolResponse, PoolStateResponse, PortfolioAnalyticsResponse, PositionResponse,
-    RebalanceRequest, SimulationRequest, SimulationResponse, StrategyPerformanceResponse,
-    StrategyResponse,
+    ListStrategiesResponse, MessageResponse, OpenPositionRequest, PnLResponse, PoolResponse,
+    PoolStateResponse, PortfolioAnalyticsResponse, PositionResponse, RebalanceRequest,
+    SimulationRequest, SimulationResponse, StrategyPerformanceResponse, StrategyResponse,
 };
 use utoipa::OpenApi;
 
@@ -45,7 +44,7 @@ use utoipa::OpenApi;
         handlers::health_check,
         handlers::liveness,
         handlers::readiness,
-        handlers::metrics,
+        handlers::get_metrics,
         // Position endpoints
         handlers::list_positions,
         handlers::get_position,
@@ -75,7 +74,6 @@ use utoipa::OpenApi;
         schemas(
             // Health
             HealthResponse,
-            MetricsResponse,
             // Positions
             ListPositionsResponse,
             PositionResponse,
@@ -130,16 +128,12 @@ impl utoipa::Modify for SecurityAddon {
     }
 }
 
-/// Returns the OpenAPI JSON specification.
-#[must_use]
-pub fn openapi_json() -> String {
-    ApiDoc::openapi().to_json().unwrap_or_default()
-}
-
-/// Returns the OpenAPI YAML specification.
-#[must_use]
-pub fn openapi_yaml() -> String {
-    ApiDoc::openapi().to_pretty_json().unwrap_or_default()
+/// Returns the OpenAPI specification as JSON.
+///
+/// # Errors
+/// Returns an error if it cannot be serialized.
+pub fn openapi_json() -> serde_json::Result<String> {
+    ApiDoc::openapi().to_pretty_json()
 }
 
 #[cfg(test)]
@@ -148,15 +142,8 @@ mod tests {
 
     #[test]
     fn test_openapi_generation() {
-        let json = openapi_json();
-        assert!(!json.is_empty());
+        let json = openapi_json().unwrap();
         assert!(json.contains("CLMM LP Strategy Optimizer API"));
-    }
-
-    #[test]
-    fn test_openapi_yaml() {
-        let yaml = openapi_yaml();
-        assert!(!yaml.is_empty());
-        assert!(yaml.contains("CLMM LP Strategy Optimizer API"));
+        assert!(json.contains("/analytics/simulate"));
     }
 }
