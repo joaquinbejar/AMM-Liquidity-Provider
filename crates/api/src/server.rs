@@ -72,6 +72,7 @@ impl ServerConfig {
         if let Some(url) = get("SOLANA_RPC_URL") {
             rpc_config.primary_url = url;
         }
+        rpc_config.fallback_urls = parse_list(get("SOLANA_RPC_BACKUP_URLS"));
 
         let auth = AuthConfig {
             jwt_secret: get("JWT_SECRET"),
@@ -87,13 +88,7 @@ impl ServerConfig {
             rpc_config,
             api_config: ApiConfig {
                 auth,
-                cors_origins: get("API_CORS_ORIGINS")
-                    .unwrap_or_default()
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|o| !o.is_empty())
-                    .map(String::from)
-                    .collect(),
+                cors_origins: parse_list(get("API_CORS_ORIGINS")),
                 cors_allow_all: parse_var(&get, "API_CORS_ALLOW_ALL", api.cors_allow_all)?,
                 request_timeout_secs: parse_var(
                     &get,
@@ -110,6 +105,17 @@ impl ServerConfig {
             },
         })
     }
+}
+
+/// Splits a comma separated value, ignoring empty items.
+fn parse_list(value: Option<String>) -> Vec<String> {
+    value
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 /// Parses a variable, falling back to `default` only when it is unset.
@@ -322,6 +328,23 @@ mod tests {
         ] {
             assert!(config(&[("API_KEYS", KEYS), (name, value)]).is_err());
         }
+    }
+
+    #[test]
+    fn rpc_fallbacks_are_only_the_configured_ones() {
+        let single = config(&[("API_KEYS", KEYS), ("SOLANA_RPC_URL", "https://a")]).unwrap();
+        let several = config(&[
+            ("API_KEYS", KEYS),
+            ("SOLANA_RPC_URL", "https://a"),
+            ("SOLANA_RPC_BACKUP_URLS", "https://b, https://c"),
+        ])
+        .unwrap();
+
+        assert_eq!(single.rpc_config.all_endpoints(), ["https://a"]);
+        assert_eq!(
+            several.rpc_config.all_endpoints(),
+            ["https://a", "https://b", "https://c"]
+        );
     }
 
     #[test]

@@ -34,7 +34,7 @@ pub async fn list_positions(
         .map(|p| PositionResponse {
             address: p.address.to_string(),
             pool_address: p.pool.to_string(),
-            owner: p.on_chain.owner.to_string(),
+            owner: p.on_chain.owner.map(|o| o.to_string()),
             tick_lower: p.on_chain.tick_lower,
             tick_upper: p.on_chain.tick_upper,
             liquidity: p.on_chain.liquidity.to_string(),
@@ -94,7 +94,7 @@ pub async fn get_position(
     let response = PositionResponse {
         address: position.address.to_string(),
         pool_address: position.pool.to_string(),
-        owner: position.on_chain.owner.to_string(),
+        owner: position.on_chain.owner.map(|o| o.to_string()),
         tick_lower: position.on_chain.tick_lower,
         tick_upper: position.on_chain.tick_upper,
         liquidity: position.on_chain.liquidity.to_string(),

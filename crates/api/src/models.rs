@@ -49,8 +49,9 @@ pub struct PositionResponse {
     pub address: String,
     /// Pool address.
     pub pool_address: String,
-    /// Owner address.
-    pub owner: String,
+    /// Wallet that holds the position NFT, if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     /// Lower tick.
     pub tick_lower: i32,
     /// Upper tick.
@@ -264,8 +265,9 @@ pub struct PoolResponse {
     pub price: Decimal,
     /// Total liquidity.
     pub liquidity: String,
-    /// Fee rate in basis points.
-    pub fee_rate_bps: u16,
+    /// Fee rate in basis points. It can be fractional.
+    #[schema(value_type = String)]
+    pub fee_rate_bps: Decimal,
     /// 24h volume in USD.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>)]

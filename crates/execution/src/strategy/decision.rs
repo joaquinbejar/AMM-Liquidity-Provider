@@ -161,7 +161,8 @@ mod tests {
             on_chain: clmm_lp_protocols::prelude::OnChainPosition {
                 address: Pubkey::new_unique(),
                 pool: Pubkey::new_unique(),
-                owner: Pubkey::new_unique(),
+                mint: Pubkey::new_unique(),
+                owner: None,
                 tick_lower: -1000,
                 tick_upper: 1000,
                 liquidity: 1000000,
@@ -187,7 +188,7 @@ mod tests {
             sqrt_price: 1 << 64,
             price: Decimal::ONE,
             liquidity: 1000000,
-            fee_rate_bps: 30,
+            fee_rate_millionths: 3_000,
             protocol_fee_rate_bps: 0,
             fee_growth_global_a: 0,
             fee_growth_global_b: 0,

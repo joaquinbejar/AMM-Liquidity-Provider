@@ -347,7 +347,8 @@ mod tests {
             on_chain: OnChainPosition {
                 address,
                 pool,
-                owner: Pubkey::new_unique(),
+                mint: Pubkey::new_unique(),
+                owner: None,
                 tick_lower: -64,
                 tick_upper: 64,
                 liquidity: 1_000,
