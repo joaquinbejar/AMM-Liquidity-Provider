@@ -442,7 +442,8 @@ Create a `.env` file based on `.env.example`:
 ```bash
 # Solana RPC
 SOLANA_RPC_URL=https://api.mainnet-beta.solana.com
-SOLANA_RPC_BACKUP_URL=https://solana-api.projectserum.com
+# Optional, comma-separated and of the same network
+SOLANA_RPC_BACKUP_URLS=
 
 # Database (optional)
 DATABASE_URL=postgres://user:pass@localhost:5432/clmm_lp

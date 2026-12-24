@@ -2,12 +2,17 @@
 //!
 //! Reads pool state from on-chain accounts.
 
-use super::whirlpool::Whirlpool;
+use super::account::decode_whirlpool;
 use crate::rpc::RpcProvider;
 use anyhow::{Context, Result};
-use borsh::BorshDeserialize;
+use orca_whirlpools_client::Whirlpool;
+use orca_whirlpools_core::{
+    FEE_RATE_DENOMINATOR, MAX_TICK_INDEX, MIN_TICK_INDEX, get_full_range_tick_indexes,
+    is_full_range_only, sqrt_price_to_price, tick_index_to_price,
+};
 use rust_decimal::Decimal;
-use rust_decimal::prelude::FromPrimitive;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+use solana_sdk::account::Account;
 use solana_sdk::pubkey::Pubkey;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -30,30 +35,26 @@ impl WhirlpoolReader {
 
     /// Gets the pool state for a given pool address.
     ///
-    /// # Arguments
-    /// * `pool_address` - The pool account address
-    ///
-    /// # Returns
-    /// The deserialized Whirlpool state
+    /// # Errors
+    /// Returns an error if the account cannot be read or is not a Whirlpool.
     pub async fn get_pool_state(&self, pool_address: &str) -> Result<WhirlpoolState> {
         let pubkey = Pubkey::from_str(pool_address).context("Invalid pool address")?;
 
         info!(pool = pool_address, "Fetching Whirlpool state");
 
         let account = self.provider.get_account(&pubkey).await?;
-        let whirlpool = Whirlpool::try_from_slice(&account.data)
-            .context("Failed to deserialize Whirlpool account")?;
+        let state = WhirlpoolState::from_account(&account, pool_address)?;
 
         debug!(
-            tick = whirlpool.tick_current_index,
-            liquidity = %whirlpool.liquidity,
+            tick = state.tick_current,
+            liquidity = %state.liquidity,
             "Parsed Whirlpool state"
         );
 
-        Ok(WhirlpoolState::from_whirlpool(&whirlpool, pool_address))
+        Ok(state)
     }
 
-    /// Gets the current price from a pool.
+    /// Gets the current price from a pool, without adjusting for token decimals.
     pub async fn get_current_price(&self, pool_address: &str) -> Result<Decimal> {
         let state = self.get_pool_state(pool_address).await?;
         Ok(state.price)
@@ -71,25 +72,27 @@ impl WhirlpoolReader {
         Ok(state.liquidity)
     }
 
-    /// Gets multiple pool states in a single batch.
+    /// Gets multiple pool states in a single batch, in the order of `addresses`.
+    ///
+    /// # Errors
+    /// Returns an error if any address is invalid, missing or not a Whirlpool.
     pub async fn get_multiple_pools(&self, addresses: &[&str]) -> Result<Vec<WhirlpoolState>> {
-        let pubkeys: Vec<Pubkey> = addresses
+        let pubkeys = addresses
             .iter()
-            .filter_map(|a| Pubkey::from_str(a).ok())
-            .collect();
+            .map(|a| Pubkey::from_str(a).with_context(|| format!("Invalid pool address: {a}")))
+            .collect::<Result<Vec<_>>>()?;
 
         let accounts = self.provider.get_multiple_accounts(&pubkeys).await?;
 
-        let mut states = Vec::new();
-        for (i, account_opt) in accounts.into_iter().enumerate() {
-            if let Some(account) = account_opt
-                && let Ok(whirlpool) = Whirlpool::try_from_slice(&account.data)
-            {
-                states.push(WhirlpoolState::from_whirlpool(&whirlpool, addresses[i]));
-            }
-        }
-
-        Ok(states)
+        addresses
+            .iter()
+            .zip(accounts)
+            .map(|(address, account)| {
+                let account = account.with_context(|| format!("Pool not found: {address}"))?;
+                WhirlpoolState::from_account(&account, address)
+                    .with_context(|| format!("Invalid pool: {address}"))
+            })
+            .collect()
     }
 }
 
@@ -108,13 +111,13 @@ pub struct WhirlpoolState {
     pub tick_spacing: u16,
     /// Current sqrt price (Q64.64).
     pub sqrt_price: u128,
-    /// Current price (derived from sqrt_price).
+    /// Current price, without adjusting for token decimals.
     pub price: Decimal,
     /// Current liquidity.
     pub liquidity: u128,
-    /// Fee rate in basis points.
-    pub fee_rate_bps: u16,
-    /// Protocol fee rate in basis points.
+    /// Fee rate in millionths (400 is 0.04%), as stored on-chain.
+    pub fee_rate_millionths: u16,
+    /// Share of the fees kept by the protocol, in basis points.
     pub protocol_fee_rate_bps: u16,
     /// Fee growth global for token A.
     pub fee_growth_global_a: u128,
@@ -123,28 +126,45 @@ pub struct WhirlpoolState {
 }
 
 impl WhirlpoolState {
+    /// Decodes a pool account.
+    pub(crate) fn from_account(account: &Account, address: &str) -> Result<Self> {
+        Ok(Self::from_whirlpool(&decode_whirlpool(account)?, address))
+    }
+
     /// Creates a WhirlpoolState from a deserialized Whirlpool.
-    fn from_whirlpool(wp: &Whirlpool, address: &str) -> Self {
+    pub(crate) fn from_whirlpool(wp: &Whirlpool, address: &str) -> Self {
         Self {
             address: address.to_string(),
-            token_mint_a: wp.token_mint_a,
-            token_mint_b: wp.token_mint_b,
+            token_mint_a: Pubkey::new_from_array(wp.token_mint_a.to_bytes()),
+            token_mint_b: Pubkey::new_from_array(wp.token_mint_b.to_bytes()),
             tick_current: wp.tick_current_index,
             tick_spacing: wp.tick_spacing,
             sqrt_price: wp.sqrt_price,
-            price: sqrt_price_to_price(wp.sqrt_price),
+            price: to_decimal(sqrt_price_to_price(wp.sqrt_price, 0, 0)),
             liquidity: wp.liquidity,
-            fee_rate_bps: wp.fee_rate,
+            fee_rate_millionths: wp.fee_rate,
             protocol_fee_rate_bps: wp.protocol_fee_rate,
             fee_growth_global_a: wp.fee_growth_global_a,
             fee_growth_global_b: wp.fee_growth_global_b,
         }
     }
 
-    /// Returns the fee rate as a decimal.
+    /// Returns the price of token A in token B, adjusted for their decimals.
+    #[must_use]
+    pub fn price_with_decimals(&self, decimals_a: u8, decimals_b: u8) -> Decimal {
+        to_decimal(sqrt_price_to_price(self.sqrt_price, decimals_a, decimals_b))
+    }
+
+    /// Returns the fee rate as a fraction (0.0004 is 0.04%).
     #[must_use]
     pub fn fee_rate(&self) -> Decimal {
-        Decimal::from(self.fee_rate_bps) / Decimal::from(10_000)
+        Decimal::from(self.fee_rate_millionths) / Decimal::from(FEE_RATE_DENOMINATOR)
+    }
+
+    /// Returns the fee rate in basis points. It can be fractional.
+    #[must_use]
+    pub fn fee_rate_bps(&self) -> Decimal {
+        self.fee_rate() * Decimal::from(10_000)
     }
 
     /// Checks if a tick is within the current range.
@@ -154,101 +174,130 @@ impl WhirlpoolState {
     }
 }
 
-/// Converts sqrt_price (Q64.64) to a human-readable price.
-///
-/// sqrt_price is stored as a Q64.64 fixed-point number.
-/// price = (sqrt_price / 2^64)^2
-fn sqrt_price_to_price(sqrt_price: u128) -> Decimal {
-    // sqrt_price is Q64.64, so we need to divide by 2^64
-    let sqrt_price_f64 = sqrt_price as f64 / (1u128 << 64) as f64;
-    let price = sqrt_price_f64 * sqrt_price_f64;
-
-    Decimal::from_f64(price).unwrap_or(Decimal::ZERO)
+/// Converts a price to `Decimal`. Every price in the tick range is representable.
+fn to_decimal(price: f64) -> Decimal {
+    Decimal::from_f64(price).unwrap_or_default()
 }
 
-/// Converts a tick index to a price.
+/// Converts a tick index to a price, without adjusting for token decimals.
 ///
-/// price = 1.0001^tick
+/// Ticks out of bounds are clamped to the closest valid one.
 #[must_use]
 pub fn tick_to_price(tick: i32) -> Decimal {
-    let base: f64 = 1.0001;
-    let price = base.powi(tick);
-    Decimal::from_f64(price).unwrap_or(Decimal::ZERO)
+    to_decimal(tick_index_to_price(
+        tick.clamp(MIN_TICK_INDEX, MAX_TICK_INDEX),
+        0,
+        0,
+    ))
 }
 
-/// Converts a price to the nearest tick index.
+/// Converts a price to the nearest valid tick index.
 ///
-/// tick = log(price) / log(1.0001)
+/// Prices that are not positive give the minimum tick.
 #[must_use]
 pub fn price_to_tick(price: Decimal) -> i32 {
-    let price_f64 = price.to_string().parse::<f64>().unwrap_or(1.0);
-    let tick = price_f64.ln() / 1.0001_f64.ln();
-    tick.round() as i32
+    if price <= Decimal::ZERO {
+        return MIN_TICK_INDEX;
+    }
+    let tick = price.to_f64().unwrap_or(f64::MAX).ln() / 1.0001_f64.ln();
+    (tick.round() as i32).clamp(MIN_TICK_INDEX, MAX_TICK_INDEX)
 }
 
-/// Calculates the tick range for a given price and width percentage.
+/// Calculates the tick range for a given price and width.
+///
+/// `width_pct` is a fraction of the price (0.1 is 10%). The range is aligned to
+/// the tick spacing, and always contains the current tick.
 #[must_use]
 pub fn calculate_tick_range(
     current_tick: i32,
     width_pct: Decimal,
     tick_spacing: u16,
 ) -> (i32, i32) {
-    let width_f64 = width_pct.to_string().parse::<f64>().unwrap_or(0.1);
+    let tick_spacing = tick_spacing.max(1);
+    let full = get_full_range_tick_indexes(tick_spacing);
+    if is_full_range_only(tick_spacing) {
+        return (full.tick_lower_index, full.tick_upper_index);
+    }
 
-    // Calculate tick delta based on width
-    // width_pct = (upper_price - lower_price) / current_price
-    // For symmetric range: upper = current * (1 + width/2), lower = current * (1 - width/2)
-    let half_width = width_f64 / 2.0;
+    // For a symmetric range: tick_delta ≈ width / (2 * ln(1.0001))
+    let half_width = width_pct.to_f64().unwrap_or_default().abs() / 2.0;
+    let tick_delta = (half_width / 1.0001_f64.ln()) as i32;
 
-    // tick_delta ≈ width_pct / (2 * ln(1.0001))
-    let tick_delta = (half_width / 1.0001_f64.ln()).abs() as i32;
+    // Round down, also for negative ticks
+    let spacing = i32::from(tick_spacing);
+    let lower = current_tick
+        .saturating_sub(tick_delta)
+        .div_euclid(spacing)
+        .saturating_mul(spacing);
+    let upper =
+        (current_tick.saturating_add(tick_delta).div_euclid(spacing) + 1).saturating_mul(spacing);
 
-    // Align to tick spacing
-    let spacing = tick_spacing as i32;
-    let lower = ((current_tick - tick_delta) / spacing) * spacing;
-    let upper = ((current_tick + tick_delta) / spacing + 1) * spacing;
-
-    (lower, upper)
+    (
+        lower.max(full.tick_lower_index),
+        upper.min(full.tick_upper_index),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orca::fixtures;
+    use rust_decimal_macros::dec;
 
     #[test]
-    fn test_tick_to_price() {
-        // tick 0 should give price 1.0
-        let price = tick_to_price(0);
-        assert!((price - Decimal::ONE).abs() < Decimal::from_f64(0.0001).unwrap());
+    fn decodes_a_mainnet_pool() {
+        let pool = WhirlpoolState::from_account(&fixtures::pool(), fixtures::POOL_ADDRESS).unwrap();
 
-        // Positive tick should give price > 1
-        let price = tick_to_price(1000);
-        assert!(price > Decimal::ONE);
-
-        // Negative tick should give price < 1
-        let price = tick_to_price(-1000);
-        assert!(price < Decimal::ONE);
+        assert_eq!(pool.tick_spacing, 4);
+        assert_eq!(pool.tick_current, -28179);
+        assert_eq!(pool.liquidity, 386_534_819_252_305);
+        assert_eq!(pool.sqrt_price, 4_508_889_934_011_639_191);
+        assert_eq!(
+            pool.token_mint_a.to_string(),
+            "So11111111111111111111111111111111111111112"
+        );
+        assert_eq!(pool.fee_rate(), dec!(0.0004));
+        assert_eq!(pool.fee_rate_bps(), dec!(4));
+        // SOL has 9 decimals and USDC has 6
+        let price = pool.price_with_decimals(9, 6);
+        assert!((price - dec!(59.744760273620)).abs() < dec!(0.000000001));
     }
 
     #[test]
-    fn test_price_to_tick() {
-        let tick = price_to_tick(Decimal::ONE);
-        assert_eq!(tick, 0);
-
-        let tick = price_to_tick(Decimal::from_f64(1.1052).unwrap());
-        assert!(tick > 0);
+    fn ticks_and_prices_are_inverse() {
+        assert_eq!(tick_to_price(0), Decimal::ONE);
+        for tick in [-443636, -28179, -1, 0, 1, 100, 443636] {
+            assert_eq!(price_to_tick(tick_to_price(tick)), tick);
+        }
+        assert_eq!(price_to_tick(Decimal::ZERO), MIN_TICK_INDEX);
+        assert_eq!(tick_to_price(i32::MAX), tick_to_price(MAX_TICK_INDEX));
     }
 
     #[test]
-    fn test_calculate_tick_range() {
-        let (lower, upper) = calculate_tick_range(0, Decimal::from_f64(0.1).unwrap(), 64);
+    fn ranges_are_aligned_and_contain_the_current_tick() {
+        for tick in [-443636, -28179, -128, -100, -64, -1, 0, 1, 63, 64, 443_000] {
+            for spacing in [1u16, 4, 64, 128] {
+                for width in [dec!(0), dec!(0.001), dec!(0.1), dec!(3)] {
+                    let (lower, upper) = calculate_tick_range(tick, width, spacing);
+                    let case = format!("tick {tick}, spacing {spacing}, width {width}");
 
-        // Should be symmetric around 0
-        assert!(lower < 0);
-        assert!(upper > 0);
+                    assert_eq!(lower % i32::from(spacing), 0, "{case}");
+                    assert_eq!(upper % i32::from(spacing), 0, "{case}");
+                    assert!(upper <= MAX_TICK_INDEX && lower >= MIN_TICK_INDEX, "{case}");
+                    // The lowest initializable tick can be above the minimum tick
+                    let full = get_full_range_tick_indexes(spacing);
+                    assert!(lower <= tick.max(full.tick_lower_index), "{case}");
+                    assert!(tick < upper, "{case}");
+                }
+            }
+        }
+        // It used to give (-64, 0), which leaves tick -100 out
+        assert_eq!(calculate_tick_range(-100, Decimal::ZERO, 64), (-128, -64));
+    }
 
-        // Should be aligned to tick spacing
-        assert_eq!(lower % 64, 0);
-        assert_eq!(upper % 64, 0);
+    #[test]
+    fn full_range_only_pools_get_the_full_range() {
+        let (lower, upper) = calculate_tick_range(0, dec!(0.1), 32_896);
+        assert_eq!((lower, upper), (-427_648, 427_648));
     }
 }

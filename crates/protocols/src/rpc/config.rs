@@ -27,10 +27,8 @@ impl Default for RpcConfig {
     fn default() -> Self {
         Self {
             primary_url: "https://api.mainnet-beta.solana.com".to_string(),
-            fallback_urls: vec![
-                "https://solana-api.projectserum.com".to_string(),
-                "https://rpc.ankr.com/solana".to_string(),
-            ],
+            // No default: a mainnet fallback would mix networks when the primary is devnet
+            fallback_urls: vec![],
             timeout: Duration::from_secs(30),
             max_retries: 3,
             retry_base_delay_ms: 100,
@@ -150,7 +148,7 @@ mod tests {
     fn test_default_config() {
         let config = RpcConfig::default();
         assert!(config.primary_url.contains("mainnet"));
-        assert!(!config.fallback_urls.is_empty());
+        assert!(config.fallback_urls.is_empty());
     }
 
     #[test]
@@ -160,8 +158,14 @@ mod tests {
             .with_fallback("https://fallback2.com");
 
         let endpoints = config.all_endpoints();
-        assert_eq!(endpoints.len(), 5); // primary + 2 default + 2 added
-        assert_eq!(endpoints[0], "https://primary.com");
+        assert_eq!(
+            endpoints,
+            [
+                "https://primary.com",
+                "https://fallback1.com",
+                "https://fallback2.com"
+            ]
+        );
     }
 
     #[test]

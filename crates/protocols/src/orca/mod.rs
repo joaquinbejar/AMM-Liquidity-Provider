@@ -1,18 +1,15 @@
-//! Orca Whirlpool protocol adapter.
+//! Orca Whirlpools adapter.
 //!
-//! This module provides functionality to interact with Orca Whirlpool pools:
-//! - Read pool state
-//! - Read position state
-//! - Execute LP operations
-//! - Calculate token amounts
+//! Accounts are decoded with the official `orca_whirlpools_client` and the math
+//! comes from `orca_whirlpools_core`. The client uses older Solana types than
+//! this workspace, so its types never leave this module.
 
-/// Executor for on-chain operations.
-pub mod executor;
+/// Validated decoding of on-chain accounts.
+pub mod account;
 /// Pool reader for on-chain state.
 pub mod pool_reader;
 /// Position reader for on-chain state.
 pub mod position_reader;
-/// Orca pool provider.
-pub mod provider;
-/// Orca whirlpool account structures.
-pub mod whirlpool;
+
+#[cfg(test)]
+pub(crate) mod fixtures;

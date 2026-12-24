@@ -7,7 +7,7 @@ const API_BASE = '/api/v1'
 export interface Position {
   address: string
   pool_address: string
-  owner: string
+  owner?: string
   tick_lower: number
   tick_upper: number
   liquidity: string

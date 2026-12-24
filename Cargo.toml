@@ -46,6 +46,10 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 # the solana-transaction 5 types re-exported by solana-sdk 5.
 solana-client = "~4.4.1"
 solana-sdk = "5.0"
+# The client uses Solana 3 types: only clmm-lp-protocols depends on it, and it
+# converts every key by its bytes.
+orca_whirlpools_client = "8.0"
+orca_whirlpools_core = "2.1"
 axum = "0.8"
 rust_decimal = "1.43"
 u256 = "0.1"
@@ -58,7 +62,6 @@ zeroize = "1.9"
 rand = "0.10"
 dotenv = "0.15"
 clap = "4.6"
-borsh = "1.8"
 rand_distr = "0.6"
 rust_decimal_macros = "1.40"
 prettytable-rs = "0.10"

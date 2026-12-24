@@ -83,8 +83,6 @@ pub struct PositionMonitor {
     /// RPC provider.
     #[allow(dead_code)]
     provider: Arc<RpcProvider>,
-    /// Whirlpool reader.
-    pool_reader: WhirlpoolReader,
     /// Position reader.
     position_reader: PositionReader,
     /// Monitored positions.
@@ -101,12 +99,10 @@ pub struct PositionMonitor {
 impl PositionMonitor {
     /// Creates a new position monitor.
     pub fn new(provider: Arc<RpcProvider>, config: MonitorConfig) -> Self {
-        let pool_reader = WhirlpoolReader::new(provider.clone());
         let position_reader = PositionReader::new(provider.clone());
 
         Self {
             provider,
-            pool_reader,
             position_reader,
             positions: Arc::new(RwLock::new(HashMap::new())),
             config,
@@ -190,24 +186,13 @@ impl PositionMonitor {
 
     /// Updates a single position.
     async fn update_position(&self, address: &Pubkey) -> anyhow::Result<()> {
-        let position = self
-            .position_reader
-            .get_position(&address.to_string())
-            .await?;
-        let pool_state = self
-            .pool_reader
-            .get_pool_state(&position.pool.to_string())
-            .await?;
+        let snapshot = self.position_reader.get_snapshot(address).await?;
+        let position = snapshot.position;
 
         // Check if in range
-        let in_range = pool_state.is_tick_in_range(position.tick_lower, position.tick_upper);
-
-        // Calculate token amounts
-        let (amount_a, amount_b) = self.position_reader.calculate_token_amounts(
-            &position,
-            pool_state.tick_current,
-            pool_state.sqrt_price,
-        );
+        let in_range = snapshot
+            .pool
+            .is_tick_in_range(position.tick_lower, position.tick_upper);
 
         // Update position state
         let mut positions = self.positions.write().await;
@@ -219,14 +204,14 @@ impl PositionMonitor {
             monitored.last_updated = chrono::Utc::now();
 
             // Update PnL
-            monitored.pnl.fees_earned_a = position.fees_owed_a;
-            monitored.pnl.fees_earned_b = position.fees_owed_b;
+            monitored.pnl.fees_earned_a = snapshot.fees_a;
+            monitored.pnl.fees_earned_b = snapshot.fees_b;
 
             debug!(
                 position = %address,
                 in_range = in_range,
-                amount_a = amount_a,
-                amount_b = amount_b,
+                amount_a = snapshot.amount_a,
+                amount_b = snapshot.amount_b,
                 "Updated position state"
             );
 

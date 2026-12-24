@@ -57,6 +57,7 @@ pub async fn get_pool(
         .map_err(|e| ApiError::not_found(format!("Pool not found: {}", e)))?;
 
     let response = PoolResponse {
+        fee_rate_bps: pool_state.fee_rate_bps(),
         address: pool_state.address,
         protocol: "orca_whirlpool".to_string(),
         token_mint_a: pool_state.token_mint_a.to_string(),
@@ -65,7 +66,6 @@ pub async fn get_pool(
         tick_spacing: pool_state.tick_spacing as i32,
         price: pool_state.price,
         liquidity: pool_state.liquidity.to_string(),
-        fee_rate_bps: pool_state.fee_rate_bps,
         volume_24h_usd: None,
         tvl_usd: None,
         apy_estimate: None,

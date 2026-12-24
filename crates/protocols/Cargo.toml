@@ -10,15 +10,15 @@ documentation = { workspace = true }
 description = { workspace = true }
 
 [dependencies]
-clmm-lp-domain = { workspace = true }
 solana-client = { workspace = true }
 solana-sdk = { workspace = true }
-serde = { workspace = true }
 anyhow = { workspace = true }
-borsh = { workspace = true }
-primitive-types = { workspace = true }
-async-trait = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
 rust_decimal = { workspace = true }
+orca_whirlpools_core = { workspace = true }
+orca_whirlpools_client = { workspace = true }
+
+[dev-dependencies]
+rust_decimal_macros = { workspace = true }
