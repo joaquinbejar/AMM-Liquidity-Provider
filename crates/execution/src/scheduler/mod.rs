@@ -2,8 +2,8 @@
 //!
 //! Provides flexible scheduling for:
 //! - Periodic evaluations
-//! - Time-based triggers
-//! - Cron-like scheduling
+//! - Daily tasks
+//! - Tasks that run once
 
 mod runner;
 mod types;

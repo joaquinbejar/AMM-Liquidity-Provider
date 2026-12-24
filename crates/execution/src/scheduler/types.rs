@@ -8,12 +8,10 @@ use tokio::time::Instant;
 pub enum Schedule {
     /// Run at fixed intervals.
     Interval(Duration),
-    /// Run at specific times (hour, minute).
+    /// Run at specific times of the day in UTC (hour, minute).
     Daily(Vec<(u8, u8)>),
     /// Run once after delay.
     Once(Duration),
-    /// Custom schedule with cron-like expression.
-    Cron(String),
 }
 
 /// A scheduled task.

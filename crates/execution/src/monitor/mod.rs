@@ -7,8 +7,9 @@
 
 mod pnl_tracker;
 mod position_monitor;
-mod state_sync;
 
 pub use pnl_tracker::*;
 pub use position_monitor::*;
-pub use state_sync::*;
+
+#[cfg(test)]
+pub(crate) use pnl_tracker::tests as pnl_fixtures;

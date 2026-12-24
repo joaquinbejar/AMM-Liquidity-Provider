@@ -143,7 +143,10 @@ pub struct WhirlpoolState {
 
 impl WhirlpoolState {
     /// Decodes a pool account.
-    pub(crate) fn from_account(account: &Account, address: &str) -> Result<Self> {
+    ///
+    /// # Errors
+    /// Returns an error if the account is not a Whirlpool.
+    pub fn from_account(account: &Account, address: &str) -> Result<Self> {
         Ok(Self::from_whirlpool(&decode_whirlpool(account)?, address))
     }
 

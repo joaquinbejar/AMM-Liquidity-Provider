@@ -1,6 +1,7 @@
 //! Scheduler implementation for task execution timing.
 
 use super::{Schedule, ScheduledTask, TaskEvent};
+use chrono::{DateTime, Days, NaiveTime, Utc};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -71,8 +72,7 @@ impl Scheduler {
         // Initialize next run times
         let now = Instant::now();
         for task in &mut self.tasks {
-            let next = Self::calculate_next_run_static(&task.schedule, now);
-            task.next_run = Some(next);
+            task.next_run = first_run(&task.schedule, now, Utc::now());
         }
 
         // Main scheduler loop
@@ -104,8 +104,7 @@ impl Scheduler {
                     events_to_send.push((task.name.clone(), event));
 
                     task.last_run = Some(now);
-                    let next = Self::calculate_next_run_static(&task.schedule, now);
-                    task.next_run = Some(next);
+                    task.next_run = run_after(&task.schedule, now, Utc::now());
 
                     debug!(
                         task = %task.name,
@@ -131,24 +130,6 @@ impl Scheduler {
         self.running.store(false, Ordering::SeqCst);
     }
 
-    /// Calculates the next run time for a schedule (static version).
-    fn calculate_next_run_static(schedule: &Schedule, from: Instant) -> Instant {
-        match schedule {
-            Schedule::Interval(duration) => from + *duration,
-            Schedule::Once(delay) => from + *delay,
-            Schedule::Daily(_times) => {
-                // Simplified: just run in 24 hours
-                // A real implementation would calculate based on wall clock time
-                from + Duration::from_secs(24 * 60 * 60)
-            }
-            Schedule::Cron(_expr) => {
-                // Simplified: just run in 1 hour
-                // A real implementation would parse the cron expression
-                from + Duration::from_secs(60 * 60)
-            }
-        }
-    }
-
     /// Gets all tasks.
     pub fn tasks(&self) -> &[ScheduledTask] {
         &self.tasks
@@ -166,10 +147,68 @@ impl Default for Scheduler {
     }
 }
 
+/// Time of the first run, or `None` if there is none.
+fn first_run(schedule: &Schedule, now: Instant, clock: DateTime<Utc>) -> Option<Instant> {
+    match schedule {
+        Schedule::Interval(delay) | Schedule::Once(delay) => Some(now + *delay),
+        Schedule::Daily(times) => times
+            .iter()
+            .filter_map(|(hour, minute)| {
+                let time = NaiveTime::from_hms_opt((*hour).into(), (*minute).into(), 0)?;
+                let today = clock.date_naive().and_time(time).and_utc();
+                let next = if today > clock {
+                    today
+                } else {
+                    today + Days::new(1)
+                };
+                (next - clock).to_std().ok()
+            })
+            .min()
+            .map(|delay| now + delay),
+    }
+}
+
+/// Time of the run after one, or `None` if it was the last.
+fn run_after(schedule: &Schedule, now: Instant, clock: DateTime<Utc>) -> Option<Instant> {
+    match schedule {
+        Schedule::Once(_) => None,
+        _ => first_run(schedule, now, clock),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::scheduler::ScheduleBuilder;
+
+    #[test]
+    fn a_task_scheduled_once_does_not_repeat() {
+        let schedule = ScheduleBuilder::once_after(Duration::from_secs(5));
+        let now = Instant::now();
+
+        assert_eq!(
+            first_run(&schedule, now, Utc::now()),
+            Some(now + Duration::from_secs(5))
+        );
+        assert_eq!(run_after(&schedule, now, Utc::now()), None);
+    }
+
+    #[test]
+    fn daily_tasks_run_at_the_next_of_their_times() {
+        let schedule = ScheduleBuilder::daily_at(vec![(9, 30), (22, 0), (99, 0)]);
+        let now = Instant::now();
+        let delay = |clock: &str| run_after(&schedule, now, clock.parse().unwrap()).unwrap() - now;
+
+        assert_eq!(delay("2026-01-01T09:00:00Z"), Duration::from_secs(30 * 60));
+        assert_eq!(
+            delay("2026-01-01T09:30:00Z"),
+            Duration::from_secs(12 * 3600 + 30 * 60)
+        );
+        assert_eq!(
+            delay("2026-01-01T23:30:00Z"),
+            Duration::from_secs(10 * 3600)
+        );
+    }
 
     #[tokio::test]
     async fn test_scheduler_creation() {

@@ -1,22 +1,20 @@
 //! Strategy executor for automated position management.
 
 use super::{
-    Decision, DecisionConfig, DecisionContext, DecisionEngine, RebalanceConfig, RebalanceExecutor,
-    RebalanceParams, RebalanceRule,
+    Decision, DecisionConfig, DecisionContext, DecisionEngine, FeeGrowth, PaybackCheck,
+    RebalancePrices,
 };
 use crate::emergency::CircuitBreaker;
-use crate::error::ExecutionError;
-use crate::lifecycle::{LifecycleTracker, RebalanceReason};
-use crate::monitor::PositionMonitor;
-use crate::transaction::TransactionManager;
-use crate::wallet::Wallet;
-use anyhow::Context;
+use crate::monitor::{MonitoredPosition, PositionMonitor};
+use crate::operations::{OperationRequest, OperationStatus, Operator};
+use anyhow::{Context, bail};
+use chrono::Utc;
 use clmm_lp_protocols::prelude::*;
-use rust_decimal::Decimal;
 use solana_sdk::pubkey::Pubkey;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{debug, error, info, warn};
 
@@ -25,12 +23,14 @@ use tracing::{debug, error, info, warn};
 pub struct ExecutorConfig {
     /// Evaluation interval in seconds.
     pub eval_interval_secs: u64,
-    /// Whether to execute decisions automatically.
+    /// Whether to execute decisions, or only log them.
     pub auto_execute: bool,
-    /// Whether to require confirmation before executing.
-    pub require_confirmation: bool,
-    /// Maximum slippage tolerance (as percentage).
-    pub max_slippage_pct: Decimal,
+    /// Maximum slippage of each transaction, in basis points.
+    pub slippage_bps: u16,
+    /// A rebalance is only done if the fees pay its cost in this time.
+    pub max_payback_hours: u32,
+    /// Highest priority fee of a transaction, to estimate the cost.
+    pub max_priority_fee_lamports: u64,
     /// Dry run mode - simulate but don't execute.
     pub dry_run: bool,
 }
@@ -39,10 +39,11 @@ impl Default for ExecutorConfig {
     fn default() -> Self {
         Self {
             eval_interval_secs: 300, // 5 minutes
-            auto_execute: false,     // Require manual confirmation by default
-            require_confirmation: true,
-            max_slippage_pct: Decimal::new(5, 3), // 0.5%
-            dry_run: false,
+            auto_execute: false,
+            slippage_bps: 50, // 0.5%
+            max_payback_hours: 48,
+            max_priority_fee_lamports: 1_000_000,
+            dry_run: true,
         }
     }
 }
@@ -53,17 +54,12 @@ pub struct StrategyExecutor {
     monitor: Arc<PositionMonitor>,
     /// Decision engine.
     decision_engine: DecisionEngine,
-    /// Transaction manager.
-    #[allow(dead_code)]
-    tx_manager: Arc<TransactionManager>,
-    /// Rebalance executor.
-    rebalance_executor: RebalanceExecutor,
+    /// Executes the decisions.
+    operator: Arc<Operator>,
     /// Circuit breaker.
     circuit_breaker: Arc<CircuitBreaker>,
-    /// Lifecycle tracker.
-    lifecycle: Arc<LifecycleTracker>,
-    /// Wallet for signing.
-    wallet: Option<Arc<Wallet>>,
+    /// Fees of each pool.
+    growth: Mutex<HashMap<Pubkey, FeeGrowth>>,
     /// Configuration.
     config: ExecutorConfig,
     /// Pool whose positions are managed. Without it, all of them.
@@ -72,47 +68,31 @@ pub struct StrategyExecutor {
     stopped: watch::Sender<bool>,
     /// Pool reader for fetching state.
     pool_reader: WhirlpoolReader,
+    /// Position reader for fetching amounts.
+    position_reader: PositionReader,
 }
 
 impl StrategyExecutor {
     /// Creates a new strategy executor.
+    #[must_use]
     pub fn new(
         provider: Arc<RpcProvider>,
         monitor: Arc<PositionMonitor>,
-        tx_manager: Arc<TransactionManager>,
-        lifecycle: Arc<LifecycleTracker>,
+        operator: Arc<Operator>,
         config: ExecutorConfig,
     ) -> Self {
-        let circuit_breaker = Arc::new(CircuitBreaker::default());
-        let pool_reader = WhirlpoolReader::new(provider.clone());
-
-        let mut rebalance_executor = RebalanceExecutor::new(
-            provider,
-            tx_manager.clone(),
-            lifecycle.clone(),
-            RebalanceConfig::default(),
-        );
-        rebalance_executor.set_dry_run(config.dry_run);
-
         Self {
             monitor,
             decision_engine: DecisionEngine::default(),
-            tx_manager,
-            rebalance_executor,
-            circuit_breaker,
-            lifecycle,
-            wallet: None,
+            operator,
+            circuit_breaker: Arc::new(CircuitBreaker::default()),
+            growth: Mutex::default(),
             config,
             pool: None,
             stopped: watch::Sender::new(false),
-            pool_reader,
+            pool_reader: WhirlpoolReader::new(provider.clone()),
+            position_reader: PositionReader::new(provider),
         }
-    }
-
-    /// Sets the wallet for signing transactions.
-    pub fn set_wallet(&mut self, wallet: Arc<Wallet>) {
-        self.wallet = Some(wallet.clone());
-        self.rebalance_executor.set_wallet(wallet);
     }
 
     /// Manages only the positions of this pool.
@@ -125,20 +105,9 @@ impl StrategyExecutor {
         self.decision_engine.set_config(config);
     }
 
-    /// Enables or disables dry run mode.
-    pub fn set_dry_run(&mut self, dry_run: bool) {
-        self.config.dry_run = dry_run;
-        self.rebalance_executor.set_dry_run(dry_run);
-    }
-
     /// Gets the circuit breaker.
     pub fn circuit_breaker(&self) -> &Arc<CircuitBreaker> {
         &self.circuit_breaker
-    }
-
-    /// Gets the lifecycle tracker.
-    pub fn lifecycle(&self) -> &Arc<LifecycleTracker> {
-        &self.lifecycle
     }
 
     /// Runs the strategy execution loop until [`Self::stop`] is called.
@@ -190,19 +159,46 @@ impl StrategyExecutor {
         let mut positions = self.monitor.get_positions().await;
         positions.retain(|p| self.pool.is_none_or(|pool| p.pool == pool));
 
+        // What the monitor knows about these ones is about to change
+        let running = self.operator.store().running().await?;
+        let busy: HashSet<Pubkey> = running
+            .iter()
+            .filter_map(|operation| operation.request.position())
+            .collect();
+        positions.retain(|p| !busy.contains(&p.address));
+
         debug!(count = positions.len(), "Evaluating positions");
 
-        let total = positions.len();
+        // The fees are measured even while the pool has no positions
+        let mut pools: HashSet<Pubkey> = positions.iter().map(|p| p.pool).collect();
+        pools.extend(self.pool);
+        let mut states = HashMap::new();
         let mut failed = 0usize;
+        for pool in pools {
+            match self.pool_reader.get_pool_state(&pool.to_string()).await {
+                Ok(state) => {
+                    let mut growth = self.growth.lock().await;
+                    growth.entry(pool).or_default().record(&state, Utc::now());
+                    states.insert(pool, state);
+                }
+                Err(e) => {
+                    warn!(pool = %pool, error = %format!("{e:#}"), "Failed to read the pool, no decision taken");
+                    failed += 1;
+                }
+            }
+        }
 
         for position in positions {
             if *self.stopped.borrow() {
                 break;
             }
-            if let Err(e) = self.evaluate_position(&position).await {
+            let Some(pool) = states.get(&position.pool) else {
+                continue;
+            };
+            if let Err(e) = self.evaluate_position(&position, pool).await {
                 warn!(
                     position = %position.address,
-                    error = %e,
+                    error = %format!("{e:#}"),
                     "Failed to evaluate position"
                 );
                 failed += 1;
@@ -211,7 +207,7 @@ impl StrategyExecutor {
 
         // Surface failures so the circuit breaker can count them
         if failed > 0 {
-            anyhow::bail!("{failed} of {total} position evaluations failed");
+            bail!("{failed} evaluations failed");
         }
 
         Ok(())
@@ -220,143 +216,193 @@ impl StrategyExecutor {
     /// Evaluates a single position.
     async fn evaluate_position(
         &self,
-        position: &crate::monitor::MonitoredPosition,
+        position: &MonitoredPosition,
+        pool: &WhirlpoolState,
     ) -> anyhow::Result<()> {
-        // Fetch current pool state
-        let pool = self
-            .pool_reader
-            .get_pool_state(&position.pool.to_string())
-            .await
-            .context("Failed to read pool state, no decision taken")?;
-
-        // Calculate hours since last rebalance from lifecycle
-        let hours_since_rebalance = self
-            .calculate_hours_since_rebalance(&position.address)
-            .await;
-
         let context = DecisionContext {
             position: position.clone(),
             pool: pool.clone(),
-            hours_since_rebalance,
+            hours_since_rebalance: self.hours_since_rebalance(position).await?,
+        };
+        let decision = self.decision_engine.decide(&context);
+        let Some(request) = request(position.address, &decision) else {
+            return Ok(());
         };
 
-        let decision = self.decision_engine.decide(&context);
-
-        if decision.requires_transaction() {
-            info!(
-                position = %position.address,
-                decision = %decision.description(),
-                dry_run = self.config.dry_run,
-                "Decision requires action"
-            );
-
-            if self.config.auto_execute {
-                self.execute_decision(position, &decision, &pool).await?;
-            }
+        if let OperationRequest::Rebalance {
+            tick_lower,
+            tick_upper,
+            ..
+        } = request
+            && !self.pays_off(position, (tick_lower, tick_upper)).await?
+        {
+            return Ok(());
         }
 
-        Ok(())
-    }
-
-    /// Calculates hours since last rebalance.
-    async fn calculate_hours_since_rebalance(&self, position: &Pubkey) -> u64 {
-        let events = self.lifecycle.get_events(position).await;
-
-        // Find the last rebalance event
-        for event in events.iter().rev() {
-            if event.event_type == crate::lifecycle::LifecycleEventType::Rebalanced {
-                let duration = chrono::Utc::now() - event.timestamp;
-                return duration.num_hours().max(0) as u64;
-            }
-        }
-
-        // If no rebalance, use position open time
-        if let Some(summary) = self.lifecycle.get_summary(position).await {
-            let duration = chrono::Utc::now() - summary.opened_at;
-            return duration.num_hours().max(0) as u64;
-        }
-
-        // Default to a large value to allow rebalancing
-        u64::MAX
-    }
-
-    /// Executes a decision.
-    async fn execute_decision(
-        &self,
-        position: &crate::monitor::MonitoredPosition,
-        decision: &Decision,
-        _pool: &WhirlpoolState,
-    ) -> anyhow::Result<()> {
         info!(
             position = %position.address,
             decision = %decision.description(),
-            "Executing decision"
+            auto_execute = self.config.auto_execute,
+            dry_run = self.config.dry_run,
+            "Decision requires action"
         );
-
-        match decision {
-            Decision::Hold => {
-                // Nothing to do
-            }
-            Decision::Rebalance {
-                new_tick_lower,
-                new_tick_upper,
-            } => {
-                let params = RebalanceParams {
-                    position: position.address,
-                    pool: position.pool,
-                    current_tick_lower: position.on_chain.tick_lower,
-                    current_tick_upper: position.on_chain.tick_upper,
-                    new_tick_lower: *new_tick_lower,
-                    new_tick_upper: *new_tick_upper,
-                    current_liquidity: position.on_chain.liquidity,
-                    reason: match self.decision_engine.config().rule {
-                        _ if !position.in_range => RebalanceReason::RangeExit,
-                        RebalanceRule::Periodic => RebalanceReason::Periodic,
-                        RebalanceRule::ILLimit(_) => RebalanceReason::ILThreshold,
-                        RebalanceRule::Threshold(_) | RebalanceRule::Never => {
-                            RebalanceReason::PriceMove
-                        }
-                    },
-                    current_il_pct: position.pnl.il_pct,
-                };
-
-                let result = self.rebalance_executor.execute(params).await;
-
-                if !result.success && !result.skipped {
-                    anyhow::bail!(
-                        "Rebalance failed: {}",
-                        result.error.unwrap_or_else(|| "unknown error".to_string())
-                    );
-                }
-            }
-            Decision::Close => self.unimplemented_action("Position close")?,
-            Decision::IncreaseLiquidity { .. } => {
-                self.unimplemented_action("Liquidity increase")?;
-            }
-            Decision::DecreaseLiquidity { .. } => {
-                self.unimplemented_action("Liquidity decrease")?;
-            }
-            Decision::CollectFees => self.unimplemented_action("Fee collection")?,
+        if self.config.auto_execute {
+            self.execute(position, &request, &decision).await?;
         }
-
         Ok(())
     }
 
-    /// Reports an action without on-chain support: logged in dry run, an error otherwise.
-    fn unimplemented_action(&self, action: &'static str) -> Result<(), ExecutionError> {
+    /// Hours since the range was set, as far as it is known.
+    async fn hours_since_rebalance(&self, position: &MonitoredPosition) -> anyhow::Result<u64> {
+        let since = self
+            .operator
+            .store()
+            .rebalanced_at(&position.address)
+            .await?
+            .or(position.pnl.tracked_since);
+        Ok(since.map_or(0, |since| {
+            u64::try_from((Utc::now() - since).num_hours()).unwrap_or_default()
+        }))
+    }
+
+    /// Checks that the fees of the new range pay the rebalance soon enough.
+    async fn pays_off(
+        &self,
+        position: &MonitoredPosition,
+        range: (i32, i32),
+    ) -> anyhow::Result<bool> {
+        let growth = self
+            .growth
+            .lock()
+            .await
+            .get(&position.pool)
+            .and_then(FeeGrowth::per_hour);
+        let Some(growth) = growth else {
+            info!(
+                position = %position.address,
+                "Rebalance delayed: the fees of the pool must be measured for an hour first"
+            );
+            return Ok(false);
+        };
+
+        let snapshot = self.position_reader.get_snapshot(&position.address).await?;
+        let mints = [
+            snapshot.pool.token_mint_a,
+            snapshot.pool.token_mint_b,
+            NATIVE_MINT,
+        ];
+        let prices = self.operator.prices().usd_prices(&mints).await?;
+        let price = |mint: &Pubkey| prices.get(mint).copied().context("Missing market price");
+        let check = PaybackCheck::new(
+            &snapshot,
+            range,
+            self.config.slippage_bps,
+            self.config.max_priority_fee_lamports,
+            RebalancePrices {
+                token_a: price(&mints[0])?,
+                token_b: price(&mints[1])?,
+                sol: price(&mints[2])?,
+            },
+            growth,
+        );
+
+        let pays_off = check.hours() <= f64::from(self.config.max_payback_hours);
+        info!(
+            position = %position.address,
+            cost_usd = check.cost_usd,
+            fees_usd_per_hour = check.fees_usd_per_hour,
+            pays_off,
+            "Rebalance cost checked"
+        );
+        Ok(pays_off)
+    }
+
+    /// Executes a decision, or simulates it in dry run.
+    async fn execute(
+        &self,
+        position: &MonitoredPosition,
+        request: &OperationRequest,
+        decision: &Decision,
+    ) -> anyhow::Result<()> {
+        let slippage = self.config.slippage_bps;
         if self.config.dry_run {
-            info!(action, "Dry run mode: action not executed");
+            let Some(owner) = position.on_chain.owner else {
+                info!(position = %position.address, "Dry run: the owner is unknown");
+                return Ok(());
+            };
+            let simulation = self.operator.check(&owner, request, slippage).await?;
+            info!(
+                position = %position.address,
+                compute_units = simulation.compute_units,
+                "Dry run: the first transaction would work"
+            );
             return Ok(());
         }
-        Err(ExecutionError::NotImplemented(action))
+
+        // The wallet can follow positions of others
+        if position.on_chain.owner != self.operator.wallet() {
+            debug!(position = %position.address, "The position is of another wallet");
+            return Ok(());
+        }
+        let reason = format!("strategy: {}", decision.description());
+        let operation = self.operator.submit(request, slippage, reason).await?;
+        let operation = self.operator.run(operation.id).await?;
+        self.monitor.wake();
+
+        if operation.status == OperationStatus::Failed {
+            bail!(
+                "{} failed: {}",
+                request.kind(),
+                operation.error.unwrap_or_default()
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Operation that applies a decision, if it needs one.
+fn request(position: Pubkey, decision: &Decision) -> Option<OperationRequest> {
+    match *decision {
+        Decision::Hold => None,
+        Decision::Rebalance {
+            new_tick_lower,
+            new_tick_upper,
+        } => Some(OperationRequest::Rebalance {
+            position,
+            tick_lower: new_tick_lower,
+            tick_upper: new_tick_upper,
+            follow_price: true,
+        }),
+        Decision::Close => Some(OperationRequest::Close { position }),
+        Decision::CollectFees => Some(OperationRequest::Collect { position }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::monitor::{MonitorConfig, MonitoredPosition, PositionPnL};
-    use crate::transaction::TransactionConfig;
+    use crate::monitor::PriceSource;
+    use crate::monitor::{MonitorConfig, PositionPnL};
+    use crate::operations::{ExecutionGuard, MemoryOperationStore};
+    use crate::transaction::{TransactionConfig, TransactionManager};
+    use async_trait::async_trait;
+    use rust_decimal::Decimal;
+
+    struct Nothing;
+
+    #[async_trait]
+    impl PriceSource for Nothing {
+        async fn usd_prices(&self, _: &[Pubkey]) -> anyhow::Result<HashMap<Pubkey, Decimal>> {
+            Ok(HashMap::new())
+        }
+    }
+
+    #[async_trait]
+    impl ExecutionGuard for Nothing {
+        async fn may_execute(&self) -> bool {
+            false
+        }
+    }
 
     fn position() -> MonitoredPosition {
         let (address, pool) = (Pubkey::new_unique(), Pubkey::new_unique());
@@ -390,34 +436,26 @@ mod tests {
             max_retries: 0,
             ..RpcConfig::default()
         }));
-        StrategyExecutor::new(
+        let operator = Operator::new(
             provider.clone(),
-            Arc::new(PositionMonitor::new(
-                provider.clone(),
-                MonitorConfig::default(),
-            )),
             Arc::new(TransactionManager::new(
-                provider,
+                provider.clone(),
                 TransactionConfig::default(),
             )),
-            Arc::new(LifecycleTracker::new()),
+            Arc::new(Nothing),
+            Arc::new(MemoryOperationStore::default()),
+            Arc::new(Nothing),
+        );
+        StrategyExecutor::new(
+            provider.clone(),
+            Arc::new(PositionMonitor::new(provider, MonitorConfig::default())),
+            Arc::new(operator),
             ExecutorConfig {
                 auto_execute: true,
                 dry_run,
                 ..ExecutorConfig::default()
             },
         )
-    }
-
-    #[tokio::test]
-    async fn rpc_failure_stops_the_evaluation() {
-        // Out of range and never rebalanced: a made-up pool would trigger a rebalance
-        let err = executor(true)
-            .evaluate_position(&position())
-            .await
-            .unwrap_err();
-
-        assert!(err.to_string().contains("no decision taken"));
     }
 
     #[tokio::test]
@@ -434,8 +472,9 @@ mod tests {
         executor.monitor.insert_for_test(position()).await;
         executor.set_pool(Pubkey::new_unique());
 
-        // Reading the pool of the position would fail
-        assert!(executor.evaluate_all().await.is_ok());
+        // Only the pool of the strategy is read, and there is no RPC
+        let error = executor.evaluate_all().await.unwrap_err();
+        assert_eq!(error.to_string(), "1 evaluations failed");
     }
 
     #[tokio::test]
@@ -457,16 +496,19 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_actions_only_pass_in_dry_run() {
-        assert!(
-            executor(true)
-                .unimplemented_action("Position close")
-                .is_ok()
+    fn only_holding_needs_no_operation() {
+        let position = Pubkey::new_unique();
+
+        assert_eq!(request(position, &Decision::Hold), None);
+        assert_eq!(
+            request(position, &Decision::Close),
+            Some(OperationRequest::Close { position })
         );
-        assert!(
-            executor(false)
-                .unimplemented_action("Position close")
-                .is_err()
-        );
+    }
+
+    #[tokio::test]
+    async fn a_position_without_history_waits_the_whole_interval() {
+        let hours = executor(true).hours_since_rebalance(&position()).await;
+        assert_eq!(hours.unwrap(), 0);
     }
 }

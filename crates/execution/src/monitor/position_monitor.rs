@@ -3,17 +3,18 @@
 use super::{PnLBaseline, PnLTracker, PositionPnL};
 use crate::alerts::{Alert, MultiNotifier, Notifier, RuleContext, RulesEngine};
 use crate::emergency::CircuitBreaker;
+use crate::sync::{AccountListener, AccountUpdate};
 use anyhow::Context;
 use async_trait::async_trait;
 use clmm_lp_protocols::prelude::*;
 use rust_decimal::Decimal;
 use solana_sdk::pubkey::Pubkey;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::{Mutex, RwLock};
-use tokio::time::{MissedTickBehavior, interval};
+use tokio::sync::{Mutex, Notify, RwLock, mpsc, watch};
+use tokio::time::{MissedTickBehavior, interval, sleep};
 use tracing::{debug, error, info, warn};
 
 /// Configuration for position monitoring.
@@ -117,6 +118,10 @@ pub struct PositionMonitor {
     notifiers: MultiNotifier,
     /// Event callback.
     on_event: Option<EventCallback>,
+    /// Accounts of the positions and their pools.
+    accounts: watch::Sender<BTreeSet<Pubkey>>,
+    /// Brings forward the next update.
+    wake: Notify,
     /// Configuration.
     config: MonitorConfig,
 }
@@ -135,6 +140,8 @@ impl PositionMonitor {
             rules: Mutex::new(RulesEngine::from_config(&config)),
             notifiers: MultiNotifier::new(),
             on_event: None,
+            accounts: watch::Sender::default(),
+            wake: Notify::new(),
             config,
         }
     }
@@ -290,10 +297,60 @@ impl PositionMonitor {
             errors.push(format!("{e:#}"));
         }
 
+        let accounts: BTreeSet<Pubkey> = self
+            .positions
+            .read()
+            .await
+            .values()
+            .flat_map(|p| [p.address, p.pool])
+            .collect();
+        self.accounts.send_if_modified(|current| {
+            let changed = *current != accounts;
+            *current = accounts;
+            changed
+        });
+
         if !errors.is_empty() {
             anyhow::bail!(errors.join("; "));
         }
         Ok(())
+    }
+
+    /// Updates now, instead of in the next cycle of [`Self::run`].
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Updates as soon as a position changes, or the price enters or leaves its
+    /// range. It never returns.
+    pub async fn follow(&self, listener: &AccountListener) {
+        let (sender, mut updates) = mpsc::channel(256);
+        let react = async {
+            while let Some(update) = updates.recv().await {
+                if self.matters(&update).await {
+                    self.wake();
+                }
+            }
+        };
+        tokio::join!(listener.run(self.accounts.subscribe(), sender), react);
+    }
+
+    /// Whether an account change must be seen now. A pool changes with every swap.
+    async fn matters(&self, update: &AccountUpdate) -> bool {
+        let positions = self.positions.read().await;
+        if positions.contains_key(&update.address) {
+            return true;
+        }
+        let address = update.address.to_string();
+        let Ok(pool) = WhirlpoolState::from_account(&update.account, &address) else {
+            return false;
+        };
+        positions
+            .values()
+            .filter(|p| p.pool == update.address)
+            .any(|p| {
+                pool.is_tick_in_range(p.on_chain.tick_lower, p.on_chain.tick_upper) != p.in_range
+            })
     }
 
     /// Reads, values and stores positions, given with their owner if known.
@@ -476,7 +533,13 @@ impl PositionMonitor {
         );
 
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                _ = ticker.tick() => {}
+                () = self.wake.notified() => {
+                    // Several accounts change in the same transaction
+                    sleep(Duration::from_secs(1)).await;
+                }
+            }
             // Moves an open breaker to half open once its timeout is over
             breaker.is_allowed().await;
 

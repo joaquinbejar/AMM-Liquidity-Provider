@@ -18,6 +18,8 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
 rust_decimal = { workspace = true }
+orca_whirlpools = { workspace = true }
+orca_rpc_client = { workspace = true }
 orca_whirlpools_core = { workspace = true }
 orca_whirlpools_client = { workspace = true }
 

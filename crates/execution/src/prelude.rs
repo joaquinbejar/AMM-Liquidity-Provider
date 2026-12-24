@@ -17,25 +17,22 @@ pub use crate::alerts::{
 
 // Emergency
 pub use crate::emergency::{
-    CircuitBreaker, CircuitBreakerConfig, CircuitBreakerStats, CircuitState, EmergencyExitConfig,
-    EmergencyExitManager, ExitResult, ExitStatus,
+    CircuitBreaker, CircuitBreakerConfig, CircuitBreakerStats, CircuitState,
 };
 
 // Errors
 pub use crate::error::ExecutionError;
 
-// Lifecycle
-pub use crate::lifecycle::{
-    AggregateStats, CloseReason, EventData, FeesCollectedData, LifecycleEvent, LifecycleEventType,
-    LifecycleTracker, LiquidityChangeData, PositionClosedData, PositionOpenedData, PositionSummary,
-    RebalanceData, RebalanceReason,
-};
-
 // Monitor
 pub use crate::monitor::{
     BaselineStore, MonitorConfig, MonitorEvent, MonitoredPosition, PnLBaseline, PnLTracker,
-    PortfolioMetrics, PositionMonitor, PositionPnL, PriceSource, ReconcileResult,
-    StateSynchronizer, SyncState,
+    PortfolioMetrics, PositionMonitor, PositionPnL, PriceSource,
+};
+
+// Operations
+pub use crate::operations::{
+    ExecutionGuard, MemoryOperationStore, Operation, OperationLimits, OperationRequest,
+    OperationStatus, OperationStore, Operator, Step,
 };
 
 // Scheduler
@@ -43,21 +40,16 @@ pub use crate::scheduler::{Schedule, ScheduleBuilder, ScheduledTask, Scheduler, 
 
 // Strategy
 pub use crate::strategy::{
-    Decision, DecisionConfig, DecisionContext, DecisionEngine, ExecutorConfig, ProfitabilityCheck,
-    RebalanceConfig, RebalanceExecutor, RebalanceParams, RebalanceResult, RebalanceRule,
-    StrategyExecutor,
+    Decision, DecisionConfig, DecisionContext, DecisionEngine, ExecutorConfig, FeeGrowth,
+    PaybackCheck, RebalanceRule, StrategyExecutor,
 };
 
 // Sync
-pub use crate::sync::{
-    AccountListener, AccountListenerConfig, AccountState, AccountUpdate, ReconcileStatus,
-    Reconciler, ReconcilerConfig, Subscription, SubscriptionType,
-};
+pub use crate::sync::{AccountListener, AccountUpdate};
 
 // Transaction
 pub use crate::transaction::{
-    PriorityLevel, SimulationResult, TransactionBuilder, TransactionConfig, TransactionManager,
-    TransactionResult, TransactionStatus,
+    PendingTransaction, PriorityLevel, Simulation, TransactionConfig, TransactionManager,
 };
 
 // Wallet

@@ -4,11 +4,11 @@
 //! - Position monitoring with real-time PnL tracking
 //! - Alert system with configurable rules
 //! - Wallet management for transaction signing
-//! - Transaction building and lifecycle management
+//! - A single path to send transactions
+//! - Operations that can be resumed
 //! - Automated strategy execution
 //! - Emergency controls and circuit breaker
-//! - Position lifecycle tracking
-//! - State synchronization
+//! - Real-time account updates
 
 /// Prelude module for convenient imports.
 pub mod prelude;
@@ -19,17 +19,17 @@ pub mod alerts;
 pub mod emergency;
 /// Error types.
 pub mod error;
-/// Position lifecycle tracking.
-pub mod lifecycle;
 /// Position monitoring.
 pub mod monitor;
+/// Changes of positions, saved after each step.
+pub mod operations;
 /// Scheduler for strategy timing.
 pub mod scheduler;
 /// Strategy execution.
 pub mod strategy;
-/// State synchronization.
+/// Real-time account updates.
 pub mod sync;
-/// Transaction building and sending.
+/// The only way to send transactions.
 pub mod transaction;
 /// Wallet management.
 pub mod wallet;

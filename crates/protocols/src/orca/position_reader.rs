@@ -68,23 +68,32 @@ impl OnChainPosition {
     /// # Errors
     /// Returns an error if the ticks are out of bounds or an amount overflows.
     pub fn token_amounts(&self, sqrt_price: u128) -> Result<(u64, u64)> {
-        ensure!(
-            is_tick_index_in_bounds(self.tick_lower)
-                && is_tick_index_in_bounds(self.tick_upper)
-                && self.tick_lower < self.tick_upper,
-            "Invalid tick range: [{}, {}]",
-            self.tick_lower,
-            self.tick_upper
-        );
-        try_get_token_estimates_from_liquidity(
+        token_amounts(
             self.liquidity,
             sqrt_price,
-            self.tick_lower,
-            self.tick_upper,
-            false,
+            (self.tick_lower, self.tick_upper),
         )
-        .map_err(|e| anyhow!("Failed to calculate token amounts: {e}"))
     }
+}
+
+/// Calculates the tokens that some liquidity is worth at a price (Q64.64), rounded
+/// down.
+///
+/// # Errors
+/// Returns an error if the ticks are out of bounds or an amount overflows.
+pub fn token_amounts(
+    liquidity: u128,
+    sqrt_price: u128,
+    (tick_lower, tick_upper): (i32, i32),
+) -> Result<(u64, u64)> {
+    ensure!(
+        is_tick_index_in_bounds(tick_lower)
+            && is_tick_index_in_bounds(tick_upper)
+            && tick_lower < tick_upper,
+        "Invalid tick range: [{tick_lower}, {tick_upper}]"
+    );
+    try_get_token_estimates_from_liquidity(liquidity, sqrt_price, tick_lower, tick_upper, false)
+        .map_err(|e| anyhow!("Failed to calculate token amounts: {e}"))
 }
 
 /// Token programs that can hold a position NFT.
@@ -200,7 +209,7 @@ fn tick_array_address(pool: &Pubkey, tick: i32, spacing: u16) -> Result<Pubkey> 
 }
 
 /// Derives the address of the position that belongs to an NFT.
-fn position_address(mint: &Pubkey) -> Result<Pubkey> {
+pub(crate) fn position_address(mint: &Pubkey) -> Result<Pubkey> {
     let (address, _) = get_position_address(&mint.to_bytes().into(), None)
         .map_err(|_| anyhow!("No position address for mint {mint}"))?;
     Ok(Pubkey::new_from_array(address.to_bytes()))

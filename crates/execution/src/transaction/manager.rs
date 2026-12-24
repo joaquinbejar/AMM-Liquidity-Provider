@@ -1,185 +1,380 @@
-//! Transaction manager for lifecycle handling.
+//! Transaction manager.
 
-use super::TransactionResult;
 use crate::error::ExecutionError;
-use anyhow::Result;
-use clmm_lp_protocols::prelude::RpcProvider;
-use solana_sdk::signature::Signature;
+use crate::operations::as_string;
+use crate::wallet::Wallet;
+use anyhow::Context;
+use clmm_lp_protocols::prelude::{Action, RpcProvider, TransactionEffects};
+use serde::{Deserialize, Serialize};
+use solana_sdk::instruction::Instruction;
+use solana_sdk::message::Message;
+use solana_sdk::pubkey::Pubkey;
+use solana_sdk::signature::{Keypair, Signature};
 use solana_sdk::transaction::Transaction;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
+
+const COMPUTE_BUDGET: Pubkey =
+    Pubkey::from_str_const("ComputeBudget111111111111111111111111111111");
+
+/// Compute units that a transaction can use at most.
+const MAX_COMPUTE_UNITS: u32 = 1_400_000;
+
+/// Bytes that a transaction can have at most.
+const MAX_TRANSACTION_SIZE: usize = 1232;
+
+/// Blocks to wait after the last valid one, because the nodes behind an RPC URL
+/// can be at different heights.
+const EXPIRY_MARGIN: u64 = 32;
+
+const MICRO_LAMPORTS: u128 = 1_000_000;
+
+/// How much to pay for priority, compared with the recent transactions that write
+/// in the same accounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PriorityLevel {
+    /// More than a quarter of them.
+    Low,
+    /// More than half of them.
+    #[default]
+    Medium,
+    /// More than three quarters of them.
+    High,
+    /// More than 95% of them.
+    Urgent,
+}
+
+impl PriorityLevel {
+    fn percentile(self) -> usize {
+        match self {
+            Self::Low => 25,
+            Self::Medium => 50,
+            Self::High => 75,
+            Self::Urgent => 95,
+        }
+    }
+}
 
 /// Configuration for transaction management.
 #[derive(Debug, Clone)]
 pub struct TransactionConfig {
-    /// Maximum retries for sending.
-    pub max_retries: u32,
-    /// Base delay for retry backoff in milliseconds.
-    pub retry_base_delay_ms: u64,
-    /// Confirmation timeout in seconds.
-    pub confirmation_timeout_secs: u64,
-    /// Whether to simulate before sending.
-    pub simulate_before_send: bool,
+    /// Priority of the transactions.
+    pub priority: PriorityLevel,
+    /// Highest priority fee of a transaction.
+    pub max_priority_fee_lamports: u64,
+    /// Time between checks of a transaction, which is also sent again.
+    pub poll_interval: Duration,
+    /// Time to wait for a result. After it, the result is unknown.
+    pub confirmation_timeout: Duration,
 }
 
 impl Default for TransactionConfig {
     fn default() -> Self {
         Self {
-            max_retries: 3,
-            retry_base_delay_ms: 500,
-            confirmation_timeout_secs: 60,
-            simulate_before_send: true,
+            priority: PriorityLevel::default(),
+            max_priority_fee_lamports: 1_000_000, // 0.001 SOL
+            poll_interval: Duration::from_secs(2),
+            confirmation_timeout: Duration::from_secs(180),
         }
     }
 }
 
-/// Manages transaction lifecycle.
+/// What must be saved before sending a transaction, to find out later if it was
+/// included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingTransaction {
+    /// Signature.
+    #[serde(with = "as_string")]
+    pub signature: Signature,
+    /// It cannot be included after this block height.
+    pub last_valid_block_height: u64,
+}
+
+/// A signed transaction, not sent yet.
+#[derive(Debug)]
+pub struct PreparedTransaction {
+    transaction: Transaction,
+    /// Identification of the transaction.
+    pub pending: PendingTransaction,
+}
+
+/// Result of a simulation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Simulation {
+    /// Compute units consumed.
+    pub compute_units: u64,
+}
+
+/// Manages the lifecycle of the transactions.
 pub struct TransactionManager {
-    /// RPC provider.
     provider: Arc<RpcProvider>,
-    /// Configuration.
     config: TransactionConfig,
 }
 
 impl TransactionManager {
     /// Creates a new transaction manager.
+    #[must_use]
     pub fn new(provider: Arc<RpcProvider>, config: TransactionConfig) -> Self {
         Self { provider, config }
     }
 
-    /// Sends a transaction with retry logic.
-    pub async fn send_transaction(&self, transaction: &Transaction) -> Result<Signature> {
-        let mut last_error = None;
+    /// Returns the configuration.
+    #[must_use]
+    pub fn config(&self) -> &TransactionConfig {
+        &self.config
+    }
 
-        for attempt in 0..=self.config.max_retries {
-            if attempt > 0 {
-                let delay = self.config.retry_base_delay_ms * 2u64.pow(attempt - 1);
-                debug!(attempt = attempt, delay_ms = delay, "Retrying transaction");
-                sleep(Duration::from_millis(delay)).await;
-            }
+    /// Simulates an action. It does not need the keys of the payer.
+    ///
+    /// # Errors
+    /// Returns an error if it would fail.
+    pub async fn simulate(
+        &self,
+        payer: &Pubkey,
+        action: &Action,
+    ) -> Result<Simulation, ExecutionError> {
+        let transaction = Transaction::new_unsigned(message(payer, action, MAX_COMPUTE_UNITS, 0));
+        check_size(&transaction)?;
+        let result = self.provider.simulate_transaction(&transaction).await?;
 
-            match self.try_send_transaction(transaction).await {
-                Ok(signature) => {
-                    info!(signature = %signature, "Transaction sent successfully");
-                    return Ok(signature);
-                }
-                // Retrying cannot help when there is no implementation
-                Err(e) if e.is::<ExecutionError>() => return Err(e),
-                Err(e) => {
-                    warn!(
-                        attempt = attempt,
-                        error = %e,
-                        "Transaction send failed"
-                    );
-                    last_error = Some(e);
-                }
-            }
+        if let Some(error) = result.err {
+            // The programs explain the error in their logs
+            let logs = result.logs.unwrap_or_default();
+            let reason = logs
+                .iter()
+                .rev()
+                .find(|line| line.contains("Error") || line.contains("insufficient"));
+            return Err(ExecutionError::Rejected(match reason {
+                Some(reason) => format!("{error}: {reason}"),
+                None => error.to_string(),
+            }));
         }
-
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Unknown error")))
+        Ok(Simulation {
+            compute_units: result.units_consumed.unwrap_or(MAX_COMPUTE_UNITS.into()),
+        })
     }
 
-    /// Tries to send a transaction once.
-    async fn try_send_transaction(&self, _transaction: &Transaction) -> Result<Signature> {
-        Err(ExecutionError::NotImplemented("Transaction sending").into())
+    /// Simulates an action, and signs it with the compute budget that it needs.
+    ///
+    /// # Errors
+    /// Returns an error if it would fail, or if the RPC fails.
+    pub async fn prepare(
+        &self,
+        wallet: &Wallet,
+        action: &Action,
+    ) -> Result<PreparedTransaction, ExecutionError> {
+        let payer = wallet.pubkey();
+        let simulation = self.simulate(&payer, action).await?;
+        let limit = compute_limit(simulation.compute_units);
+        let price = self.priority_price(action, limit).await;
+
+        let (blockhash, last_valid_block_height) = self.provider.get_latest_blockhash().await?;
+        let mut transaction = Transaction::new_unsigned(message(&payer, action, limit, price));
+        let mut signers: Vec<&Keypair> = vec![wallet.keypair()];
+        signers.extend(&action.signers);
+        transaction
+            .try_sign(&signers, blockhash)
+            .context("Cannot sign the transaction")?;
+        check_size(&transaction)?;
+
+        debug!(limit, price, "Transaction prepared");
+        Ok(PreparedTransaction {
+            pending: PendingTransaction {
+                signature: transaction.signatures[0],
+                last_valid_block_height,
+            },
+            transaction,
+        })
     }
 
-    /// Waits for transaction confirmation.
-    pub async fn wait_for_confirmation(&self, signature: &Signature) -> Result<TransactionResult> {
+    /// Sends a transaction until there is a result.
+    ///
+    /// # Errors
+    /// Returns [`ExecutionError::Failed`] or [`ExecutionError::Expired`] if it is
+    /// safe to try again with another transaction, and [`ExecutionError::Unknown`]
+    /// if it is not.
+    pub async fn send(
+        &self,
+        prepared: &PreparedTransaction,
+    ) -> Result<TransactionEffects, ExecutionError> {
+        info!(signature = %prepared.pending.signature, "Sending transaction");
+        self.wait(&prepared.pending, Some(&prepared.transaction))
+            .await
+    }
+
+    /// Waits for the result of a transaction sent before, maybe by another process.
+    ///
+    /// # Errors
+    /// The same as [`Self::send`].
+    pub async fn resolve(
+        &self,
+        pending: &PendingTransaction,
+    ) -> Result<TransactionEffects, ExecutionError> {
+        self.wait(pending, None).await
+    }
+
+    async fn wait(
+        &self,
+        pending: &PendingTransaction,
+        transaction: Option<&Transaction>,
+    ) -> Result<TransactionEffects, ExecutionError> {
+        let signature = pending.signature;
         let start = Instant::now();
-        let timeout = Duration::from_secs(self.config.confirmation_timeout_secs);
-
-        info!(signature = %signature, "Waiting for confirmation");
-
-        loop {
-            if start.elapsed() > timeout {
-                return Err(anyhow::anyhow!("Confirmation timeout"));
+        while start.elapsed() < self.config.confirmation_timeout {
+            // The same signature is never included twice
+            if let Some(transaction) = transaction
+                && let Err(e) = self.provider.send_transaction(transaction).await
+            {
+                warn!(signature = %signature, error = %format!("{e:#}"), "Sending failed");
             }
+            sleep(self.config.poll_interval).await;
 
-            match self.check_confirmation(signature).await {
-                Ok(Some(result)) => {
-                    info!(
-                        signature = %signature,
-                        slot = result.slot,
-                        time_ms = result.confirmation_time.as_millis(),
-                        "Transaction confirmed"
-                    );
-                    return Ok(result);
-                }
-                Ok(None) => {
-                    // Not confirmed yet
-                    sleep(Duration::from_millis(500)).await;
-                }
+            let status = match self.provider.get_transaction_status(&signature).await {
+                Ok(status) => status,
                 Err(e) => {
-                    error!(signature = %signature, error = %e, "Confirmation check failed");
-                    return Err(e);
+                    warn!(signature = %signature, error = %format!("{e:#}"), "No status");
+                    continue;
+                }
+            };
+            match status.result {
+                Some(Ok(())) => {
+                    info!(signature = %signature, "Transaction confirmed");
+                    return match self.provider.get_transaction_effects(&signature).await {
+                        Ok(effects) => Ok(effects),
+                        Err(e) => {
+                            warn!(signature = %signature, error = %format!("{e:#}"), "No details");
+                            Err(ExecutionError::Unknown(signature))
+                        }
+                    };
+                }
+                Some(Err(error)) => return Err(ExecutionError::Failed(signature, error)),
+                None if status.found => {}
+                None => {
+                    let limit = pending
+                        .last_valid_block_height
+                        .saturating_add(EXPIRY_MARGIN);
+                    if status.block_height > limit {
+                        return Err(ExecutionError::Expired(signature));
+                    }
                 }
             }
         }
+        Err(ExecutionError::Unknown(signature))
     }
 
-    /// Checks if a transaction is confirmed.
-    async fn check_confirmation(&self, signature: &Signature) -> Result<Option<TransactionResult>> {
-        let status = self.provider.get_signature_status(signature).await?;
+    /// Price of a compute unit in micro-lamports, within the limit.
+    async fn priority_price(&self, action: &Action, compute_limit: u32) -> u64 {
+        let mut accounts: Vec<Pubkey> = action
+            .instructions
+            .iter()
+            .flat_map(|ix| &ix.accounts)
+            .filter(|meta| meta.is_writable)
+            .map(|meta| meta.pubkey)
+            .collect();
+        accounts.sort_unstable();
+        accounts.dedup();
+        accounts.truncate(128);
 
-        match status {
-            Some(err) => {
-                // Transaction failed
-                Err(anyhow::anyhow!("Transaction failed: {:?}", err))
-            }
-            None => {
-                // Check if confirmed by getting slot
-                // For now, assume not confirmed
-                Ok(None)
-            }
-        }
-    }
-
-    /// Sends and confirms a transaction.
-    pub async fn send_and_confirm(&self, transaction: &Transaction) -> Result<TransactionResult> {
-        let signature = self.send_transaction(transaction).await?;
-        self.wait_for_confirmation(&signature).await
-    }
-
-    /// Simulates a transaction.
-    pub async fn simulate(&self, _transaction: &Transaction) -> Result<SimulationResult> {
-        Err(ExecutionError::NotImplemented("Transaction simulation").into())
+        // Without this information it only takes longer
+        let fees = self
+            .provider
+            .get_priority_fees(&accounts)
+            .await
+            .unwrap_or_default();
+        let max = u128::from(self.config.max_priority_fee_lamports) * MICRO_LAMPORTS
+            / u128::from(compute_limit.max(1));
+        percentile(fees, self.config.priority.percentile())
+            .min(u64::try_from(max).unwrap_or(u64::MAX))
     }
 }
 
-/// Result of transaction simulation.
-#[derive(Debug, Clone)]
-pub struct SimulationResult {
-    /// Whether simulation succeeded.
-    pub success: bool,
-    /// Simulation logs.
-    pub logs: Vec<String>,
-    /// Compute units consumed.
-    pub compute_units: u64,
-    /// Error message if failed.
-    pub error: Option<String>,
+/// Units used in the simulation, with a margin: the pool can change until then.
+fn compute_limit(units: u64) -> u32 {
+    let limit = units.saturating_mul(13) / 10 + 10_000;
+    u32::try_from(limit)
+        .unwrap_or(u32::MAX)
+        .min(MAX_COMPUTE_UNITS)
+}
+
+fn percentile(mut values: Vec<u64>, percentile: usize) -> u64 {
+    values.sort_unstable();
+    let index = values.len() * percentile / 100;
+    values.get(index).copied().unwrap_or_default()
+}
+
+fn message(payer: &Pubkey, action: &Action, compute_limit: u32, price: u64) -> Message {
+    let budget = |kind: u8, value: &[u8]| {
+        let data = [&[kind], value].concat();
+        Instruction::new_with_bytes(COMPUTE_BUDGET, &data, vec![])
+    };
+    let mut instructions = vec![
+        budget(2, &compute_limit.to_le_bytes()),
+        budget(3, &price.to_le_bytes()),
+    ];
+    instructions.extend(action.instructions.iter().cloned());
+    Message::new(&instructions, Some(payer))
+}
+
+fn check_size(transaction: &Transaction) -> Result<(), ExecutionError> {
+    let signatures = usize::from(transaction.message.header.num_required_signatures);
+    let size = 1 + signatures * 64 + transaction.message_data().len();
+    if size > MAX_TRANSACTION_SIZE {
+        return Err(ExecutionError::Rejected(format!(
+            "the transaction has {size} bytes, and the maximum is {MAX_TRANSACTION_SIZE}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clmm_lp_protocols::prelude::RpcConfig;
 
-    #[tokio::test]
-    async fn send_and_simulate_fail_while_unimplemented() {
-        let manager = TransactionManager::new(
-            Arc::new(RpcProvider::new(RpcConfig::localhost())),
-            TransactionConfig::default(),
-        );
-        let transaction = Transaction::default();
+    #[test]
+    fn the_compute_budget_goes_first() {
+        let payer = Pubkey::new_unique();
+        let action = Action {
+            instructions: vec![Instruction::new_with_bytes(payer, &[7], vec![])],
+            signers: vec![],
+        };
 
-        for err in [
-            manager.send_transaction(&transaction).await.unwrap_err(),
-            manager.simulate(&transaction).await.unwrap_err(),
-        ] {
-            assert!(err.is::<ExecutionError>());
-        }
+        let message = message(&payer, &action, 300_000, 5);
+
+        assert_eq!(message.instructions.len(), 3);
+        assert_eq!(message.instructions[0].data, [2, 224, 147, 4, 0]);
+        assert_eq!(message.instructions[1].data, [3, 5, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(message.instructions[2].data, [7]);
+    }
+
+    #[test]
+    fn the_compute_limit_has_a_margin_and_a_maximum() {
+        assert_eq!(compute_limit(100_000), 140_000);
+        assert_eq!(compute_limit(1_399_999), MAX_COMPUTE_UNITS);
+        assert_eq!(compute_limit(u64::MAX), MAX_COMPUTE_UNITS);
+    }
+
+    #[test]
+    fn priority_is_a_percentile() {
+        let fees = vec![5, 1, 4, 2, 3];
+        assert_eq!(percentile(fees.clone(), 50), 3);
+        assert_eq!(percentile(fees, 95), 5);
+        assert_eq!(percentile(vec![], 50), 0);
+    }
+
+    #[test]
+    fn transactions_that_do_not_fit_are_rejected() {
+        let payer = Pubkey::new_unique();
+        let action = Action {
+            instructions: vec![Instruction::new_with_bytes(payer, &[0; 1200], vec![])],
+            signers: vec![],
+        };
+        let transaction = Transaction::new_unsigned(message(&payer, &action, 1, 1));
+
+        assert!(matches!(
+            check_size(&transaction),
+            Err(ExecutionError::Rejected(_))
+        ));
     }
 }

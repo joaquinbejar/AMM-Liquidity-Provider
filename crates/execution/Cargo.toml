@@ -10,7 +10,6 @@ documentation = { workspace = true }
 description = { workspace = true }
 
 [dependencies]
-clmm-lp-domain = { workspace = true }
 clmm-lp-protocols = { workspace = true }
 solana-client = { workspace = true }
 solana-sdk = { workspace = true }
@@ -27,6 +26,7 @@ zeroize = { workspace = true }
 uuid = { workspace = true }
 reqwest = { workspace = true }
 bs58 = "0.5"
+futures = { workspace = true }
 
 [dev-dependencies]
 rust_decimal_macros = { workspace = true }
