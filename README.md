@@ -4,7 +4,7 @@
 [![PRs](https://img.shields.io/github/issues-pr/joaquinbejar/CLMM-Liquidity-Provider.svg)](https://github.com/joaquinbejar/CLMM-Liquidity-Provider/pulls)
 [![Build Status](https://img.shields.io/github/actions/workflow/status/joaquinbejar/CLMM-Liquidity-Provider/build.yml)](https://github.com/joaquinbejar/CLMM-Liquidity-Provider/actions)
 [![Coverage](https://img.shields.io/codecov/c/github/joaquinbejar/CLMM-Liquidity-Provider)](https://codecov.io/gh/joaquinbejar/CLMM-Liquidity-Provider)
-[![Rust Version](https://img.shields.io/badge/rust-1.90%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust Version](https://img.shields.io/badge/rust-1.100.1-orange.svg)](https://www.rust-lang.org/)
 [![Docker](https://img.shields.io/badge/docker-ready-blue.svg)](https://github.com/joaquinbejar/CLMM-Liquidity-Provider/pkgs/container/clmm-liquidity-provider%2Fapi)
 
 ### Crates
@@ -122,7 +122,7 @@ graph TD
 
 | Category | Technology |
 |----------|------------|
-| **Language** | Rust 1.90+ (Edition 2024) |
+| **Language** | Rust 1.100.1 (Edition 2024) |
 | **Async Runtime** | Tokio |
 | **Web Framework** | Axum |
 | **Database** | PostgreSQL (SQLx) |
@@ -232,7 +232,7 @@ The project is being built in incremental phases. **Current version: 0.3.0**
 
 ### Prerequisites
 
-- **Rust**: 1.90+ (edition 2024)
+- **Rust**: 1.100.1 (edition 2024). `rustup` installs it from `rust-toolchain.toml`
 - **Node.js**: 22.22+ (for web dashboard)
 - **Make**: Build automation
 - **Docker**: Optional, for PostgreSQL

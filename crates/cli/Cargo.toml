@@ -17,7 +17,7 @@ clmm-lp-optimization = { workspace = true }
 clmm-lp-protocols = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
-dotenv =  { workspace = true }
+dotenvy = { workspace = true }
 tracing-subscriber = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 chrono = { workspace = true }

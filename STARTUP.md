@@ -6,7 +6,7 @@ This guide explains how to start all services in the correct order to have the c
 
 Before starting, ensure you have the following installed:
 
-- **Rust**: 1.90+ (`rustup update stable`)
+- **Rust**: 1.100.1. `rustup` installs it from `rust-toolchain.toml`
 - **Node.js**: 22.22+ (`node --version`)
 - **PostgreSQL**: 14+ (or Docker, to run it)
 - **Make**: Build automation tool

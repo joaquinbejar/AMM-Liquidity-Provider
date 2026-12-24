@@ -10,7 +10,7 @@ use commands::{
     AnalyzeArgs, BacktestArgs, MarketDataArgs, OptimizeArgs, run_analyze, run_backtest,
     run_market_data, run_optimize,
 };
-use dotenv::dotenv;
+use dotenvy::dotenv;
 use prettytable::{Table, row};
 use std::env;
 

@@ -62,7 +62,7 @@ tower = "0.5"
 tower-http = { version = "0.7", features = ["trace", "cors"] }
 zeroize = "1.9"
 rand = "0.10"
-dotenv = "0.15"
+dotenvy = "0.15"
 clap = "4.6"
 rand_distr = "0.6"
 rust_decimal_macros = "1.40"
