@@ -12,20 +12,19 @@ A modern web dashboard for the CLMM Liquidity Provider Strategy Optimizer.
 
 ## Tech Stack
 
-- **React 18** - UI framework
+- **React 19** - UI framework
 - **TypeScript** - Type safety
 - **Vite** - Build tool
 - **TailwindCSS** - Styling
 - **React Query** - Data fetching and caching
 - **React Router** - Client-side routing
-- **Recharts** - Charts and visualizations
 - **Lucide React** - Icons
 
 ## Getting Started
 
 ### Prerequisites
 
-- Node.js 18+
+- Node.js 22.22+
 - npm or yarn
 
 ### Installation
@@ -86,7 +85,7 @@ web/
 │   ├── main.tsx        # Entry point
 │   └── index.css       # Global styles
 ├── package.json
-├── tailwind.config.js
+├── eslint.config.js
 ├── tsconfig.json
 └── vite.config.ts
 ```

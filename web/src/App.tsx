@@ -1,4 +1,4 @@
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
+import { BrowserRouter, Routes, Route, Navigate } from 'react-router'
 import { Toaster } from '@/components/ui/toaster'
 import Layout from '@/components/Layout'
 import Dashboard from '@/pages/Dashboard'
@@ -13,7 +13,7 @@ import Settings from '@/pages/Settings'
 function App() {
   return (
     <BrowserRouter>
-      <div className="dark min-h-screen bg-background">
+      <div className="dark min-h-screen bg-background text-foreground">
         <Routes>
           <Route path="/" element={<Layout />}>
             <Route index element={<Navigate to="/dashboard" replace />} />

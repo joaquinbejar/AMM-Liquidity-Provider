@@ -34,22 +34,22 @@ route:
   # Child routes for specific alert routing
   routes:
     # Critical alerts - immediate notification
-    - match:
-        severity: critical
+    - matchers:
+        - severity="critical"
       receiver: 'critical-receiver'
       group_wait: 10s
       repeat_interval: 1h
 
     # Warning alerts - less urgent
-    - match:
-        severity: warning
+    - matchers:
+        - severity="warning"
       receiver: 'warning-receiver'
       group_wait: 1m
       repeat_interval: 4h
 
     # Trading-specific alerts
-    - match_re:
-        alertname: ^(HighImpermanentLoss|PositionOutOfRange|TransactionFailureRate)$
+    - matchers:
+        - alertname=~"HighImpermanentLoss|PositionOutOfRange|TransactionFailureRate"
       receiver: 'trading-receiver'
       group_wait: 30s
       repeat_interval: 2h
@@ -57,17 +57,17 @@ route:
 # Inhibition rules to suppress certain alerts
 inhibit_rules:
   # If API is down, suppress high latency alerts
-  - source_match:
-      alertname: 'APIDown'
-    target_match:
-      alertname: 'APIHighLatency'
+  - source_matchers:
+      - alertname="APIDown"
+    target_matchers:
+      - alertname="APIHighLatency"
     equal: ['job']
 
   # If PostgreSQL is down, suppress connection alerts
-  - source_match:
-      alertname: 'PostgresDown'
-    target_match:
-      alertname: 'PostgresHighConnections'
+  - source_matchers:
+      - alertname="PostgresDown"
+    target_matchers:
+      - alertname="PostgresHighConnections"
 
 # Receivers define notification channels
 receivers:

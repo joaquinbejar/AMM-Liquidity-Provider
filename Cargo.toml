@@ -32,14 +32,14 @@ clmm-lp-api = { path = "crates/api", version = "0.3" }
 clmm-lp-cli = { path = "crates/cli", version = "0.3" }
 
 # External dependencies
-tokio = { version = "1.53", features = ["full"] }
+tokio = { version = "1.55", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = "0.3"
-uuid = { version = "1.26", features = ["v4", "serde"] }
+uuid = { version = "1.30", features = ["v4", "serde"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "bigdecimal", "rust_decimal", "json"] }
 # Keep on the 4.4 line: 4.5 moved to solana-transaction 6, which does not match
@@ -52,7 +52,6 @@ orca_whirlpools_client = "8.0"
 orca_whirlpools_core = "2.1"
 axum = "0.8"
 rust_decimal = "1.43"
-u256 = "0.1"
 primitive-types = { version = "0.14", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 async-trait = "0.1"

@@ -10,7 +10,7 @@
 # -----------------------------------------------------------------------------
 # Stage 1: Build
 # -----------------------------------------------------------------------------
-FROM node:20-alpine AS builder
+FROM node:26-alpine AS builder
 
 WORKDIR /app
 
@@ -29,7 +29,7 @@ RUN npm run build
 # -----------------------------------------------------------------------------
 # Stage 2: Runtime (nginx)
 # -----------------------------------------------------------------------------
-FROM nginx:alpine AS runtime
+FROM nginx:1.30-alpine AS runtime
 
 # Copy custom nginx config
 COPY Docker/nginx.conf /etc/nginx/conf.d/default.conf

@@ -23,7 +23,7 @@ services:
   # Prometheus - Metrics Collection
   # ---------------------------------------------------------------------------
   prometheus:
-    image: prom/prometheus:v2.47.0
+    image: prom/prometheus:v3.17.0
     container_name: clmm-prometheus
     restart: unless-stopped
     command:
@@ -51,7 +51,7 @@ services:
   # Grafana - Visualization
   # ---------------------------------------------------------------------------
   grafana:
-    image: grafana/grafana:10.2.0
+    image: grafana/grafana:13.4.1
     container_name: clmm-grafana
     restart: unless-stopped
     environment:
@@ -59,7 +59,7 @@ services:
       - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
       - GF_USERS_ALLOW_SIGN_UP=false
       - GF_SERVER_ROOT_URL=${GRAFANA_ROOT_URL:-http://localhost:3001}
-      - GF_INSTALL_PLUGINS=grafana-clock-panel,grafana-piechart-panel
+      - GF_PLUGINS_PREINSTALL=grafana-clock-panel
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - grafana_data:/var/lib/grafana
@@ -79,7 +79,7 @@ services:
   # Alertmanager - Alert Routing
   # ---------------------------------------------------------------------------
   alertmanager:
-    image: prom/alertmanager:v0.26.0
+    image: prom/alertmanager:v0.35.1
     container_name: clmm-alertmanager
     restart: unless-stopped
     command:
@@ -104,7 +104,7 @@ services:
   # Node Exporter - System Metrics
   # ---------------------------------------------------------------------------
   node-exporter:
-    image: prom/node-exporter:v1.6.1
+    image: prom/node-exporter:v1.13.1
     container_name: clmm-node-exporter
     restart: unless-stopped
     command:
@@ -125,7 +125,7 @@ services:
   # Postgres Exporter - Database Metrics
   # ---------------------------------------------------------------------------
   postgres-exporter:
-    image: prometheuscommunity/postgres-exporter:v0.15.0
+    image: prometheuscommunity/postgres-exporter:v0.21.1
     container_name: clmm-postgres-exporter
     restart: unless-stopped
     environment:
@@ -142,7 +142,7 @@ services:
   # Loki - Log Aggregation (Optional)
   # ---------------------------------------------------------------------------
   loki:
-    image: grafana/loki:2.9.0
+    image: grafana/loki:3.7.11
     container_name: clmm-loki
     restart: unless-stopped
     command: -config.file=/etc/loki/local-config.yaml
@@ -154,16 +154,17 @@ services:
       - loki_data:/loki
 
   # ---------------------------------------------------------------------------
-  # Promtail - Log Collector (Optional)
+  # Alloy - Log Collector (Optional). Replaces Promtail, which has no more releases
   # ---------------------------------------------------------------------------
-  promtail:
-    image: grafana/promtail:2.9.0
-    container_name: clmm-promtail
+  alloy:
+    image: grafana/alloy:v1.23.0
+    container_name: clmm-alloy
     restart: unless-stopped
     volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
       - /var/log:/var/log:ro
-      - /var/lib/docker/containers:/var/lib/docker/containers:ro
-    command: -config.file=/etc/promtail/config.yml
+      - alloy_data:/var/lib/alloy/data
+    command: run --storage.path=/var/lib/alloy/data /etc/alloy/config.alloy
     networks:
       - clmm-monitoring
     depends_on:
@@ -187,3 +188,4 @@ volumes:
   grafana_data:
   alertmanager_data:
   loki_data:
+  alloy_data:
