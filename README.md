@@ -26,12 +26,14 @@
 
 # CLMM Liquidity Provider Strategy Optimizer - Solana
 
-A powerful, production-ready strategy optimization and execution engine for liquidity providers on Solana Concentrated Liquidity Market Makers (CLMMs). This project supports **Orca Whirlpools**, **Raydium CLMM**, and **Meteora DLMM**.
+A strategy analysis and optimization engine for liquidity providers on Solana Concentrated Liquidity Market Makers (CLMMs), targeting **Orca Whirlpools**.
+
+> **⚠️ Experimental.** On-chain execution is not implemented: nothing in this project opens, closes or rebalances real positions yet. Outside dry run mode those operations return an explicit error. Do not rely on its numbers to manage real funds.
 
 Built for market makers and sophisticated LPs who need to:
 - Analyze pools and calculate impermanent loss (IL) in real-time
 - Simulate positions over historical data with multiple rebalancing strategies
-- Execute automated rebalancing based on volatility, volume, and asset correlation
+- Evaluate rebalancing decisions in dry run mode
 - Monitor positions with real-time alerts and notifications
 - Access everything via CLI, REST API, or Web Dashboard
 
@@ -147,27 +149,26 @@ graph TD
 
 ## 📅 Roadmap & Status
 
-The project is being built in incremental phases. **Current version: 0.2.0**
+The project is being built in incremental phases. **Current version: 0.3.0**
 
-| Phase | Name | Status | Progress |
-|-------|------|--------|----------|
-| 0 | Foundation | ✅ Complete | 100% |
-| 1 | Core Domain Models | ✅ Complete | 100% |
-| 2 | Simulation Engine | ✅ Complete | 100% |
-| 3 | Data Integration | ✅ Complete | 100% |
-| 4 | Optimization Engine | ✅ Complete | 100% |
-| 5 | CLI & Reporting | ✅ Complete | 100% |
-| 6 | Database & Persistence | ✅ Complete | 100% |
-| 7 | Blockchain Integration | ✅ Complete | 100% |
-| 8 | Live Monitoring | ✅ Complete | 100% |
-| 9 | Transaction Execution | ✅ Complete | 100% |
-| 10 | Strategy Automation | ✅ Complete | 100% |
-| 11 | REST API | ✅ Complete | 100% |
-| 12 | Web Dashboard | ✅ Complete | 100% |
-| 13 | Production Hardening | ✅ Complete | 100% |
-| 14 | Advanced Features | � Planned | 0% |
+| Phase | Name | Status | Notes |
+|-------|------|--------|-------|
+| 0 | Foundation | ✅ Complete |  |
+| 1 | Core Domain Models | 🚧 Partial | Duplicated models being unified |
+| 2 | Simulation Engine | 🚧 Partial | Price change missing from the results |
+| 3 | Data Integration | 🚧 Partial | Birdeye and Jupiter sources under review |
+| 4 | Optimization Engine | 🚧 Partial | Objectives and simulators under review |
+| 5 | CLI & Reporting | 🚧 Partial | Commands work, reports under review |
+| 6 | Database & Persistence | 🚧 Partial | API state is only in memory |
+| 7 | Blockchain Integration | 🚧 Partial | Account layouts under review |
+| 8 | Live Monitoring | 🚧 Partial | Not connected to the API |
+| 9 | Transaction Execution | ❌ Not implemented | Returns an explicit error |
+| 10 | Strategy Automation | 🚧 Partial | Decisions only, dry run |
+| 11 | REST API | 🚧 Partial | Auth, roles and rate limiting ready |
+| 12 | Web Dashboard | 🚧 Partial | Depends on the API |
+| 13 | Production Hardening | 🚧 Partial | In progress |
+| 14 | Advanced Features | � Planned |  |
 
-**Overall Progress: ~100%** (Phases 0-13 complete, Phase 14 planned for future)
 
 ---
 
@@ -179,7 +180,7 @@ The project is being built in incremental phases. **Current version: 0.2.0**
 - **Impermanent Loss**: Precise IL calculation for concentrated positions with range boundaries
 - **Backtesting**: Simulate LP positions against historical price data with multiple rebalancing strategies
 - **Optimization**: Find optimal tick ranges using Grid Search with configurable objective functions
-- **Multi-Protocol**: Support for Orca Whirlpools, Raydium CLMM (Meteora DLMM planned)
+- **Protocol**: Orca Whirlpools
 
 ### Rebalancing Strategies
 
@@ -208,8 +209,8 @@ The project is being built in incremental phases. **Current version: 0.2.0**
 ### REST API
 
 - **OpenAPI/Swagger**: Full API documentation at `/docs`
-- **JWT Authentication**: Secure API access with role-based permissions
-- **API Key Support**: Alternative authentication method
+- **Authentication**: Required by default, with API keys (`X-API-Key`) or signed JWTs
+- **Roles**: `read_only`, `execute` and `admin`, each one including the previous
 - **WebSocket**: Real-time position updates and alerts
 
 ### Web Dashboard
@@ -447,9 +448,12 @@ SOLANA_RPC_BACKUP_URL=https://solana-api.projectserum.com
 DATABASE_URL=postgres://user:pass@localhost:5432/clmm_lp
 
 # API Configuration
-API_HOST=0.0.0.0
+API_HOST=127.0.0.1
 API_PORT=8080
-JWT_SECRET=your-secret-key-change-in-production
+# Required: the server does not start without API_KEYS or JWT_SECRET
+# Generate keys with: openssl rand -hex 32
+API_KEYS=<key>:execute
+DRY_RUN=true
 
 # Data Providers
 BIRDEYE_API_KEY=your-birdeye-api-key
@@ -481,7 +485,10 @@ Strategies can be configured via JSON files:
 
 ## 🔒 Security Considerations
 
-- **Dry Run Mode**: Always test strategies in dry-run mode before live execution
+- **Dry Run Mode**: On by default (`DRY_RUN`), and it always wins over the setting of each strategy
+- **Authentication**: Only the health probes are public. Changing anything requires the `execute` role
+- **CORS**: Closed by default. List allowed origins in `API_CORS_ORIGINS`
+- **Wallet Files**: Rejected if other users can read them (use `chmod 600`)
 - **API Keys**: Never commit API keys or secrets to version control
 - **Wallet Security**: Use hardware wallets or secure key management for production
 - **Rate Limiting**: Built-in rate limiting for RPC and API calls
@@ -540,7 +547,7 @@ Strategies can be configured via JSON files:
 
 ## 🐳 Docker Deployment
 
-The project includes full Docker support for production deployment.
+The project includes Docker images and a Compose file.
 
 ### Quick Start with Docker Compose
 
@@ -548,7 +555,7 @@ The project includes full Docker support for production deployment.
 # Navigate to Docker directory
 cd Docker
 
-# Copy environment template
+# Copy environment template, then set POSTGRES_PASSWORD and API_KEYS
 cp .env.example .env
 
 # Start all services

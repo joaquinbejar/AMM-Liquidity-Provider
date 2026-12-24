@@ -1,15 +1,20 @@
 //! Server configuration and startup.
 
+use crate::auth::AuthConfig;
 use crate::handlers::health::init_start_time;
-use crate::middleware::{RateLimiter, request_logging};
+use crate::middleware::{RateLimit, RateLimiter, rate_limit, request_logging};
 use crate::openapi::ApiDoc;
 use crate::routes::create_versioned_router;
 use crate::state::{ApiConfig, AppState};
-use axum::{Router, middleware};
+use anyhow::Context;
+use axum::{
+    Router,
+    http::{HeaderName, HeaderValue, Method, header},
+    middleware,
+};
 use clmm_lp_protocols::prelude::RpcConfig;
-use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::str::FromStr;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tower_http::{
@@ -17,7 +22,7 @@ use tower_http::{
     timeout::TimeoutLayer,
     trace::TraceLayer,
 };
-use tracing::info;
+use tracing::{info, warn};
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
@@ -37,11 +42,88 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            host: "0.0.0.0".to_string(),
+            host: "127.0.0.1".to_string(),
             port: 8080,
             rpc_config: RpcConfig::default(),
             api_config: ApiConfig::default(),
         }
+    }
+}
+
+impl ServerConfig {
+    /// Loads the configuration from environment variables.
+    ///
+    /// # Errors
+    /// Returns an error if a variable is malformed or authentication is not safe.
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
+
+    /// Loads the configuration from a variable lookup. Empty values count as unset.
+    ///
+    /// # Errors
+    /// Returns an error if a variable is malformed or authentication is not safe.
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let get = |name: &str| get(name).filter(|v| !v.trim().is_empty());
+        let default = Self::default();
+        let api = default.api_config;
+
+        let mut rpc_config = default.rpc_config;
+        if let Some(url) = get("SOLANA_RPC_URL") {
+            rpc_config.primary_url = url;
+        }
+
+        let auth = AuthConfig {
+            jwt_secret: get("JWT_SECRET"),
+            api_keys: AuthConfig::parse_api_keys(&get("API_KEYS").unwrap_or_default())?,
+            require_auth: parse_var(&get, "API_REQUIRE_AUTH", api.auth.require_auth)?,
+            token_expiry_secs: parse_var(&get, "JWT_EXPIRY_SECS", api.auth.token_expiry_secs)?,
+        };
+        auth.validate()?;
+
+        Ok(Self {
+            host: get("API_HOST").unwrap_or(default.host),
+            port: parse_var(&get, "API_PORT", default.port)?,
+            rpc_config,
+            api_config: ApiConfig {
+                auth,
+                cors_origins: get("API_CORS_ORIGINS")
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|o| !o.is_empty())
+                    .map(String::from)
+                    .collect(),
+                cors_allow_all: parse_var(&get, "API_CORS_ALLOW_ALL", api.cors_allow_all)?,
+                request_timeout_secs: parse_var(
+                    &get,
+                    "API_REQUEST_TIMEOUT_SECS",
+                    api.request_timeout_secs,
+                )?,
+                rate_limit_per_minute: parse_var(
+                    &get,
+                    "API_RATE_LIMIT_RPM",
+                    api.rate_limit_per_minute,
+                )?,
+                trust_proxy: parse_var(&get, "API_TRUST_PROXY", api.trust_proxy)?,
+                dry_run: parse_var(&get, "DRY_RUN", api.dry_run)?,
+            },
+        })
+    }
+}
+
+/// Parses a variable, falling back to `default` only when it is unset.
+fn parse_var<T: FromStr>(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: T,
+) -> anyhow::Result<T> {
+    match get(name) {
+        Some(value) => value
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("{name} has an invalid value")),
+        None => Ok(default),
     }
 }
 
@@ -55,14 +137,13 @@ pub struct ApiServer {
 
 impl ApiServer {
     /// Creates a new API server.
-    pub fn new(config: ServerConfig) -> Self {
+    ///
+    /// # Errors
+    /// Returns an error if the authentication configuration is not safe.
+    pub fn new(config: ServerConfig) -> anyhow::Result<Self> {
+        config.api_config.auth.validate()?;
         let state = AppState::new(config.rpc_config.clone(), config.api_config.clone());
-        Self { config, state }
-    }
-
-    /// Creates a new API server with custom state.
-    pub fn with_state(config: ServerConfig, state: AppState) -> Self {
-        Self { config, state }
+        Ok(Self { config, state })
     }
 
     /// Gets the application state.
@@ -71,27 +152,24 @@ impl ApiServer {
     }
 
     /// Builds the router with all middleware.
-    pub fn build_router(&self) -> Router {
-        let _api_keys: HashSet<String> = self.config.api_config.api_keys.iter().cloned().collect();
-        let _rate_limiter = Arc::new(RateLimiter::new(
-            self.config.api_config.rate_limit_per_minute,
-        ));
+    ///
+    /// # Errors
+    /// Returns an error if a CORS origin is malformed.
+    pub fn build_router(&self) -> anyhow::Result<Router> {
+        let api = &self.config.api_config;
 
-        let mut router = create_versioned_router(self.state.clone());
+        let mut router = create_versioned_router(self.state.clone())
+            .merge(SwaggerUi::new("/docs").url("/api-docs/openapi.json", ApiDoc::openapi()))
+            .layer(middleware::from_fn_with_state(
+                RateLimit {
+                    limiter: RateLimiter::new(api.rate_limit_per_minute),
+                    trust_proxy: api.trust_proxy,
+                },
+                rate_limit,
+            ))
+            .layer(middleware::from_fn(request_logging));
 
-        // Add Swagger UI at /docs
-        router =
-            router.merge(SwaggerUi::new("/docs").url("/api-docs/openapi.json", ApiDoc::openapi()));
-
-        // Add middleware
-        router = router.layer(middleware::from_fn(request_logging));
-
-        // Add CORS if enabled
-        if self.config.api_config.enable_cors {
-            let cors = CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any);
+        if let Some(cors) = cors_layer(api)? {
             router = router.layer(cors);
         }
 
@@ -99,30 +177,17 @@ impl ApiServer {
         #[allow(deprecated)]
         {
             router = router.layer(TimeoutLayer::new(Duration::from_secs(
-                self.config.api_config.request_timeout_secs,
+                api.request_timeout_secs,
             )));
         }
 
         // Add tracing
-        router = router.layer(TraceLayer::new_for_http());
-
-        router
+        Ok(router.layer(TraceLayer::new_for_http()))
     }
 
     /// Starts the server.
     pub async fn run(self) -> anyhow::Result<()> {
-        init_start_time();
-
-        let addr: SocketAddr = format!("{}:{}", self.config.host, self.config.port).parse()?;
-
-        let router = self.build_router();
-
-        info!(address = %addr, "Starting API server");
-
-        let listener = TcpListener::bind(addr).await?;
-        axum::serve(listener, router).await?;
-
-        Ok(())
+        self.run_with_shutdown(std::future::pending()).await
     }
 
     /// Starts the server with graceful shutdown.
@@ -132,21 +197,58 @@ impl ApiServer {
     ) -> anyhow::Result<()> {
         init_start_time();
 
-        let addr: SocketAddr = format!("{}:{}", self.config.host, self.config.port).parse()?;
+        if !self.config.api_config.auth.require_auth {
+            warn!("Authentication is disabled: anyone who can reach this port has full access");
+        }
 
-        let router = self.build_router();
+        let router = self.build_router()?;
+        let listener = TcpListener::bind((self.config.host.as_str(), self.config.port)).await?;
 
-        info!(address = %addr, "Starting API server with graceful shutdown");
+        info!(address = %listener.local_addr()?, "Starting API server");
 
-        let listener = TcpListener::bind(addr).await?;
-        axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown_signal)
-            .await?;
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal)
+        .await?;
 
         info!("API server stopped");
 
         Ok(())
     }
+}
+
+/// Builds the CORS layer, if any cross origin access is allowed.
+fn cors_layer(config: &ApiConfig) -> anyhow::Result<Option<CorsLayer>> {
+    if config.cors_allow_all {
+        return Ok(Some(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods(Any)
+                .allow_headers(Any),
+        ));
+    }
+    if config.cors_origins.is_empty() {
+        return Ok(None);
+    }
+
+    let origins = config
+        .cors_origins
+        .iter()
+        .map(|o| HeaderValue::from_str(o).with_context(|| format!("Invalid CORS origin: {o}")))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    Ok(Some(
+        CorsLayer::new()
+            .allow_origin(origins)
+            .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+            .allow_headers([
+                header::AUTHORIZATION,
+                header::CONTENT_TYPE,
+                HeaderName::from_static("x-api-key"),
+            ]),
+    ))
 }
 
 /// Creates a shutdown signal that listens for Ctrl+C.
@@ -155,4 +257,196 @@ pub async fn shutdown_signal() {
         .await
         .expect("Failed to install Ctrl+C handler");
     info!("Shutdown signal received");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::AuthState;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    const SECRET: &str = "0123456789abcdef0123456789abcdef";
+    const KEYS: &str = "reader-key-000000,trader-key-000000:execute";
+
+    fn config(vars: &[(&str, &str)]) -> anyhow::Result<ServerConfig> {
+        ServerConfig::from_vars(|name| {
+            vars.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.to_string())
+        })
+    }
+
+    fn router(vars: &[(&str, &str)]) -> Router {
+        ApiServer::new(config(vars).unwrap())
+            .unwrap()
+            .build_router()
+            .unwrap()
+    }
+
+    async fn status(
+        router: &Router,
+        method: &str,
+        path: &str,
+        header: Option<(&str, &str)>,
+    ) -> StatusCode {
+        let mut request = Request::builder().method(method).uri(path);
+        if let Some((name, value)) = header {
+            request = request.header(name, value);
+        }
+        router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[test]
+    fn refuses_to_start_without_credentials() {
+        assert!(config(&[]).is_err());
+        assert!(config(&[("API_KEYS", ""), ("JWT_SECRET", " ")]).is_err());
+        assert!(ApiServer::new(ServerConfig::default()).is_err());
+        assert!(config(&[("API_REQUIRE_AUTH", "false")]).is_ok());
+    }
+
+    #[test]
+    fn malformed_variables_are_errors() {
+        for (name, value) in [
+            ("API_REQUIRE_AUTH", "no"),
+            ("DRY_RUN", "0"),
+            ("API_PORT", "http"),
+        ] {
+            assert!(config(&[("API_KEYS", KEYS), (name, value)]).is_err());
+        }
+    }
+
+    #[test]
+    fn dry_run_is_on_unless_disabled() {
+        let on = config(&[("API_KEYS", KEYS)]).unwrap();
+        let off = config(&[("API_KEYS", KEYS), ("DRY_RUN", "false")]).unwrap();
+
+        assert!(ApiServer::new(on).unwrap().state().dry_run);
+        assert!(!ApiServer::new(off).unwrap().state().dry_run);
+    }
+
+    #[tokio::test]
+    async fn only_health_probes_are_public() {
+        let router = router(&[("API_KEYS", KEYS)]);
+
+        assert_eq!(
+            status(&router, "GET", "/api/v1/health/live", None).await,
+            StatusCode::OK
+        );
+        for (method, path) in [
+            ("GET", "/api/v1/metrics"),
+            ("GET", "/api/v1/positions"),
+            ("GET", "/api/v1/ws/positions"),
+            ("POST", "/api/v1/strategies"),
+            ("DELETE", "/api/v1/positions/abc"),
+        ] {
+            assert_eq!(
+                status(&router, method, path, None).await,
+                StatusCode::UNAUTHORIZED,
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn api_key_roles_are_enforced() {
+        let router = router(&[("API_KEYS", KEYS)]);
+        let reader = Some(("X-API-Key", "reader-key-000000"));
+        let trader = Some(("X-API-Key", "trader-key-000000"));
+        let start = "/api/v1/strategies/missing/start";
+
+        assert_eq!(
+            status(&router, "GET", "/api/v1/strategies", reader).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(&router, "POST", start, reader).await,
+            StatusCode::FORBIDDEN
+        );
+        // Authorized: the handler answers that the strategy does not exist
+        assert_eq!(
+            status(&router, "POST", start, trader).await,
+            StatusCode::NOT_FOUND
+        );
+        let wrong = Some(("X-API-Key", "wrong-key-0000000"));
+        assert_eq!(
+            status(&router, "GET", "/api/v1/strategies", wrong).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn jwt_and_websocket_credentials_work() {
+        let config = config(&[("JWT_SECRET", SECRET), ("API_KEYS", KEYS)]).unwrap();
+        let token = AuthState::new(config.api_config.auth.clone())
+            .create_token("user", vec!["read_only".into()])
+            .unwrap();
+        let router = ApiServer::new(config).unwrap().build_router().unwrap();
+
+        for (name, value) in [
+            ("Authorization", format!("Bearer {token}")),
+            (
+                "Sec-WebSocket-Protocol",
+                format!("clmm.v1, clmm.auth.{token}"),
+            ),
+            (
+                "Sec-WebSocket-Protocol",
+                "clmm.v1, clmm.auth.reader-key-000000".to_string(),
+            ),
+        ] {
+            assert_eq!(
+                status(
+                    &router,
+                    "GET",
+                    "/api/v1/strategies",
+                    Some((name, value.as_str()))
+                )
+                .await,
+                StatusCode::OK
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limit_is_mounted() {
+        let router = router(&[("API_KEYS", KEYS), ("API_RATE_LIMIT_RPM", "2")]);
+        let path = "/api/v1/health/live";
+
+        assert_eq!(status(&router, "GET", path, None).await, StatusCode::OK);
+        assert_eq!(status(&router, "GET", path, None).await, StatusCode::OK);
+        assert_eq!(
+            status(&router, "GET", path, None).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[tokio::test]
+    async fn cors_only_allows_configured_origins() {
+        let router = router(&[
+            ("API_KEYS", KEYS),
+            ("API_CORS_ORIGINS", "https://app.example"),
+        ]);
+
+        for (origin, allowed) in [
+            ("https://app.example", true),
+            ("https://evil.example", false),
+        ] {
+            let request = Request::builder()
+                .uri("/api/v1/health/live")
+                .header("Origin", origin)
+                .body(Body::empty())
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            let header = response.headers().get("access-control-allow-origin");
+            assert_eq!(header.is_some_and(|h| h == origin), allowed, "{origin}");
+        }
+    }
 }

@@ -1,5 +1,7 @@
 // API client for CLMM LP backend
 
+import { getApiKey } from './auth'
+
 const API_BASE = '/api/v1'
 
 export interface Position {
@@ -122,10 +124,12 @@ export interface ComponentHealth {
 // API functions
 
 async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
+  const apiKey = getApiKey()
   const response = await fetch(`${API_BASE}${url}`, {
     ...options,
     headers: {
       'Content-Type': 'application/json',
+      ...(apiKey && { 'X-API-Key': apiKey }),
       ...options?.headers,
     },
   })

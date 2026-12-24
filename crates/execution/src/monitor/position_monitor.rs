@@ -136,6 +136,15 @@ impl PositionMonitor {
         Ok(())
     }
 
+    /// Inserts an already loaded position, bypassing the RPC.
+    #[cfg(test)]
+    pub(crate) async fn insert_for_test(&self, position: MonitoredPosition) {
+        self.positions
+            .write()
+            .await
+            .insert(position.address, position);
+    }
+
     /// Removes a position from monitoring.
     pub async fn remove_position(&self, position_address: &Pubkey) {
         let mut positions = self.positions.write().await;

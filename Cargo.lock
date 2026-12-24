@@ -386,6 +386,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
 dependencies = [
  "aws-lc-sys",
+ "untrusted 0.7.1",
  "zeroize",
 ]
 
@@ -916,7 +917,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "clmm-lp-api"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -927,7 +928,9 @@ dependencies = [
  "clmm-lp-optimization",
  "clmm-lp-protocols",
  "clmm-lp-simulation",
+ "dotenv",
  "futures",
+ "jsonwebtoken",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -945,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "clmm-lp-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -971,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "clmm-lp-data"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -992,7 +995,7 @@ dependencies = [
 
 [[package]]
 name = "clmm-lp-domain"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "primitive-types",
  "rust_decimal",
@@ -1003,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "clmm-lp-execution"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1028,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "clmm-lp-optimization"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "clmm-lp-domain",
  "clmm-lp-simulation",
@@ -1042,7 +1045,7 @@ dependencies = [
 
 [[package]]
 name = "clmm-lp-protocols"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1060,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "clmm-lp-simulation"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "clmm-lp-domain",
  "primitive-types",
@@ -2596,6 +2599,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsonwebtoken"
+version = "12.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f347a975eb5fa8f5c4eadce6c1152c11c326cf32cf839fb64ff12d5cb8f4ce8b"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "getrandom 0.4.3",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "signature 3.0.0",
+ "zeroize",
+]
+
+[[package]]
 name = "k256"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3544,7 +3563,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -3688,7 +3707,7 @@ dependencies = [
  "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -7101,6 +7120,12 @@ checksum = "382810877fe448991dfc7f0dd6e3ae5d58088fd0ea5e35189655f84e6814fa56"
 dependencies = [
  "void",
 ]
+
+[[package]]
+name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
 
 [[package]]
 name = "untrusted"

@@ -17,6 +17,8 @@ pub mod prelude;
 pub mod alerts;
 /// Emergency controls and circuit breaker.
 pub mod emergency;
+/// Error types.
+pub mod error;
 /// Position lifecycle tracking.
 pub mod lifecycle;
 /// Position monitoring.

@@ -1,5 +1,6 @@
 //! Rebalancing execution logic.
 
+use crate::error::ExecutionError;
 use crate::lifecycle::{FeesCollectedData, LifecycleTracker, RebalanceData, RebalanceReason};
 use crate::transaction::TransactionManager;
 use crate::wallet::Wallet;
@@ -7,7 +8,7 @@ use clmm_lp_protocols::prelude::*;
 use rust_decimal::Decimal;
 use solana_sdk::pubkey::Pubkey;
 use std::sync::Arc;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 /// Configuration for rebalancing.
 #[derive(Debug, Clone)]
@@ -61,6 +62,8 @@ pub struct RebalanceParams {
 pub struct RebalanceResult {
     /// Whether rebalance was successful.
     pub success: bool,
+    /// Whether the rebalance was deliberately not attempted (not profitable).
+    pub skipped: bool,
     /// Old position address.
     pub old_position: Pubkey,
     /// New position address (if created).
@@ -172,6 +175,7 @@ impl RebalanceExecutor {
 
         let mut result = RebalanceResult {
             success: false,
+            skipped: false,
             old_position: params.position,
             new_position: None,
             fees_collected: None,
@@ -189,6 +193,7 @@ impl RebalanceExecutor {
                 min_required = %profitability.min_required_benefit,
                 "Rebalance not profitable, skipping"
             );
+            result.skipped = true;
             result.error = Some("Rebalance not profitable".to_string());
             return result;
         }
@@ -314,54 +319,40 @@ impl RebalanceExecutor {
 
     /// Collects fees from a position.
     async fn collect_fees(&self, _position: &Pubkey) -> anyhow::Result<(u64, u64)> {
-        // TODO: Implement actual fee collection via Whirlpool instruction
-        debug!("Would collect fees");
-        Ok((0, 0))
+        Err(ExecutionError::NotImplemented("Fee collection").into())
     }
 
     /// Decreases liquidity from a position.
     async fn decrease_liquidity(
         &self,
         _position: &Pubkey,
-        liquidity: u128,
+        _liquidity: u128,
     ) -> anyhow::Result<u128> {
-        // TODO: Implement actual liquidity decrease via Whirlpool instruction
-        debug!(liquidity = liquidity, "Would decrease liquidity");
-        Ok(liquidity)
+        Err(ExecutionError::NotImplemented("Liquidity decrease").into())
     }
 
     /// Closes a position.
     async fn close_position(&self, _position: &Pubkey) -> anyhow::Result<()> {
-        // TODO: Implement actual position close via Whirlpool instruction
-        debug!("Would close position");
-        Ok(())
+        Err(ExecutionError::NotImplemented("Position close").into())
     }
 
     /// Opens a new position.
     async fn open_position(
         &self,
         _pool: &Pubkey,
-        tick_lower: i32,
-        tick_upper: i32,
+        _tick_lower: i32,
+        _tick_upper: i32,
     ) -> anyhow::Result<Pubkey> {
-        // TODO: Implement actual position open via Whirlpool instruction
-        debug!(
-            tick_lower = tick_lower,
-            tick_upper = tick_upper,
-            "Would open position"
-        );
-        Ok(Pubkey::new_unique())
+        Err(ExecutionError::NotImplemented("Position open").into())
     }
 
     /// Increases liquidity in a position.
     async fn increase_liquidity(
         &self,
         _position: &Pubkey,
-        liquidity: u128,
+        _liquidity: u128,
     ) -> anyhow::Result<u128> {
-        // TODO: Implement actual liquidity increase via Whirlpool instruction
-        debug!(liquidity = liquidity, "Would increase liquidity");
-        Ok(liquidity)
+        Err(ExecutionError::NotImplemented("Liquidity increase").into())
     }
 }
 
@@ -387,5 +378,64 @@ mod tests {
         let config = RebalanceConfig::default();
         assert_eq!(config.max_slippage_bps, 50);
         assert!(config.collect_fees_first);
+    }
+
+    fn executor(dry_run: bool) -> RebalanceExecutor {
+        let provider = Arc::new(RpcProvider::new(RpcConfig::localhost()));
+        let tx_manager = Arc::new(TransactionManager::new(
+            provider.clone(),
+            crate::transaction::TransactionConfig::default(),
+        ));
+        let config = RebalanceConfig {
+            // Bypass the profitability gate: these tests exercise execution.
+            min_profit_multiplier: Decimal::ZERO,
+            ..RebalanceConfig::default()
+        };
+        let mut executor = RebalanceExecutor::new(
+            provider,
+            tx_manager,
+            Arc::new(LifecycleTracker::new()),
+            config,
+        );
+        executor.set_dry_run(dry_run);
+        executor
+    }
+
+    fn params() -> RebalanceParams {
+        RebalanceParams {
+            position: Pubkey::new_unique(),
+            pool: Pubkey::new_unique(),
+            current_tick_lower: -64,
+            current_tick_upper: 64,
+            new_tick_lower: 0,
+            new_tick_upper: 128,
+            current_liquidity: 1_000,
+            reason: RebalanceReason::RangeExit,
+            current_il_pct: Decimal::new(10, 2),
+        }
+    }
+
+    #[tokio::test]
+    async fn live_rebalance_fails_instead_of_inventing_a_position() {
+        let executor = executor(false);
+        let params = params();
+        let position = params.position;
+
+        let result = executor.execute(params).await;
+
+        assert!(!result.success);
+        assert!(!result.skipped);
+        assert!(result.new_position.is_none());
+        assert_eq!(result.liquidity_removed, 0);
+        assert!(result.error.unwrap().contains("not implemented"));
+        assert!(executor.lifecycle.get_events(&position).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dry_run_rebalance_never_reports_a_new_position() {
+        let result = executor(true).execute(params()).await;
+
+        assert!(result.success);
+        assert!(result.new_position.is_none());
     }
 }

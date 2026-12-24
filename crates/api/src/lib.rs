@@ -34,7 +34,7 @@ pub mod state;
 /// WebSocket handlers.
 pub mod websocket;
 
-pub use auth::{AuthConfig, AuthError, AuthState, Claims, Role};
+pub use auth::{AuthConfig, AuthConfigError, AuthError, AuthState, Claims, Role};
 pub use error::ApiError;
 pub use openapi::ApiDoc;
 pub use server::{ApiServer, ServerConfig};

@@ -17,7 +17,7 @@ use utoipa::OpenApi;
 #[openapi(
     info(
         title = "CLMM LP Strategy Optimizer API",
-        version = "0.1.1-alpha.2",
+        version = env!("CARGO_PKG_VERSION"),
         description = "REST API for the CLMM Liquidity Provider Strategy Optimizer. \
                        Provides endpoints for position management, strategy automation, \
                        pool analysis, and portfolio analytics.",
@@ -98,7 +98,8 @@ use utoipa::OpenApi;
             SimulationResponse,
         )
     ),
-    modifiers(&SecurityAddon)
+    modifiers(&SecurityAddon),
+    security(("api_key" = []), ("bearer_auth" = []))
 )]
 pub struct ApiDoc;
 

@@ -5,10 +5,12 @@ use super::{
     RebalanceParams,
 };
 use crate::emergency::CircuitBreaker;
+use crate::error::ExecutionError;
 use crate::lifecycle::{LifecycleTracker, RebalanceReason};
 use crate::monitor::PositionMonitor;
 use crate::transaction::TransactionManager;
 use crate::wallet::Wallet;
+use anyhow::Context;
 use clmm_lp_protocols::prelude::*;
 use rust_decimal::Decimal;
 use std::sync::Arc;
@@ -176,6 +178,9 @@ impl StrategyExecutor {
 
         debug!(count = positions.len(), "Evaluating positions");
 
+        let total = positions.len();
+        let mut failed = 0usize;
+
         for position in positions {
             if let Err(e) = self.evaluate_position(&position).await {
                 warn!(
@@ -183,7 +188,13 @@ impl StrategyExecutor {
                     error = %e,
                     "Failed to evaluate position"
                 );
+                failed += 1;
             }
+        }
+
+        // Surface failures so the circuit breaker can count them
+        if failed > 0 {
+            anyhow::bail!("{failed} of {total} position evaluations failed");
         }
 
         Ok(())
@@ -199,20 +210,7 @@ impl StrategyExecutor {
             .pool_reader
             .get_pool_state(&position.pool.to_string())
             .await
-            .unwrap_or_else(|_| WhirlpoolState {
-                address: position.pool.to_string(),
-                token_mint_a: solana_sdk::pubkey::Pubkey::default(),
-                token_mint_b: solana_sdk::pubkey::Pubkey::default(),
-                tick_current: 0,
-                tick_spacing: 64,
-                sqrt_price: 1 << 64,
-                price: Decimal::ONE,
-                liquidity: 0,
-                fee_rate_bps: 30,
-                protocol_fee_rate_bps: 0,
-                fee_growth_global_a: 0,
-                fee_growth_global_b: 0,
-            });
+            .context("Failed to read pool state, no decision taken")?;
 
         // Calculate hours since last rebalance from lifecycle
         let hours_since_rebalance = self
@@ -304,27 +302,122 @@ impl StrategyExecutor {
 
                 let result = self.rebalance_executor.execute(params).await;
 
-                if !result.success
-                    && let Some(err) = result.error
-                {
-                    error!(error = %err, "Rebalance failed");
+                if !result.success && !result.skipped {
+                    anyhow::bail!(
+                        "Rebalance failed: {}",
+                        result.error.unwrap_or_else(|| "unknown error".to_string())
+                    );
                 }
             }
-            Decision::Close => {
-                info!("Would execute close");
-                // TODO: Implement close via emergency exit manager
+            Decision::Close => self.unimplemented_action("Position close")?,
+            Decision::IncreaseLiquidity { .. } => {
+                self.unimplemented_action("Liquidity increase")?;
             }
-            Decision::IncreaseLiquidity { amount } => {
-                info!(amount = %amount, "Would execute increase liquidity");
+            Decision::DecreaseLiquidity { .. } => {
+                self.unimplemented_action("Liquidity decrease")?;
             }
-            Decision::DecreaseLiquidity { amount } => {
-                info!(amount = %amount, "Would execute decrease liquidity");
-            }
-            Decision::CollectFees => {
-                info!("Would execute collect fees");
-            }
+            Decision::CollectFees => self.unimplemented_action("Fee collection")?,
         }
 
         Ok(())
+    }
+
+    /// Reports an action without on-chain support: logged in dry run, an error otherwise.
+    fn unimplemented_action(&self, action: &'static str) -> Result<(), ExecutionError> {
+        if self.config.dry_run {
+            info!(action, "Dry run mode: action not executed");
+            return Ok(());
+        }
+        Err(ExecutionError::NotImplemented(action))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monitor::{MonitorConfig, MonitoredPosition, PositionPnL};
+    use crate::transaction::TransactionConfig;
+    use solana_sdk::pubkey::Pubkey;
+
+    fn position() -> MonitoredPosition {
+        let (address, pool) = (Pubkey::new_unique(), Pubkey::new_unique());
+        MonitoredPosition {
+            address,
+            pool,
+            on_chain: OnChainPosition {
+                address,
+                pool,
+                owner: Pubkey::new_unique(),
+                tick_lower: -64,
+                tick_upper: 64,
+                liquidity: 1_000,
+                fee_growth_inside_a: 0,
+                fee_growth_inside_b: 0,
+                fees_owed_a: 0,
+                fees_owed_b: 0,
+            },
+            pnl: PositionPnL::default(),
+            in_range: false,
+            last_updated: chrono::Utc::now(),
+        }
+    }
+
+    fn executor(dry_run: bool) -> StrategyExecutor {
+        // Nothing listens on port 1, so every RPC call fails
+        let provider = Arc::new(RpcProvider::new(RpcConfig {
+            primary_url: "http://127.0.0.1:1".to_string(),
+            fallback_urls: vec![],
+            max_retries: 0,
+            ..RpcConfig::default()
+        }));
+        StrategyExecutor::new(
+            provider.clone(),
+            Arc::new(PositionMonitor::new(
+                provider.clone(),
+                MonitorConfig::default(),
+            )),
+            Arc::new(TransactionManager::new(
+                provider,
+                TransactionConfig::default(),
+            )),
+            ExecutorConfig {
+                auto_execute: true,
+                dry_run,
+                ..ExecutorConfig::default()
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn rpc_failure_stops_the_evaluation() {
+        // Out of range and never rebalanced: a made-up pool would trigger a rebalance
+        let err = executor(true)
+            .evaluate_position(&position())
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("no decision taken"));
+    }
+
+    #[tokio::test]
+    async fn failed_evaluations_reach_the_circuit_breaker() {
+        let executor = executor(true);
+        executor.monitor.insert_for_test(position()).await;
+
+        assert!(executor.evaluate_all().await.is_err());
+    }
+
+    #[test]
+    fn unimplemented_actions_only_pass_in_dry_run() {
+        assert!(
+            executor(true)
+                .unimplemented_action("Position close")
+                .is_ok()
+        );
+        assert!(
+            executor(false)
+                .unimplemented_action("Position close")
+                .is_err()
+        );
     }
 }

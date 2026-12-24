@@ -1,43 +1,16 @@
 //! Middleware components.
 
 use crate::handlers::health::{increment_error_count, increment_request_count};
-use axum::{extract::Request, http::StatusCode, middleware::Next, response::Response};
-use std::collections::HashSet;
+use axum::{
+    extract::{ConnectInfo, Request, State},
+    http::StatusCode,
+    middleware::Next,
+    response::Response,
+};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
-
-/// API key authentication middleware.
-pub async fn api_key_auth(
-    api_keys: Arc<HashSet<String>>,
-    request: Request,
-    next: Next,
-) -> Result<Response, StatusCode> {
-    // Skip auth for health endpoints
-    let path = request.uri().path();
-    if path.starts_with("/health") || path == "/metrics" {
-        return Ok(next.run(request).await);
-    }
-
-    // Check for API key in header
-    let api_key = request
-        .headers()
-        .get("X-API-Key")
-        .and_then(|v| v.to_str().ok());
-
-    match api_key {
-        Some(key) if api_keys.is_empty() || api_keys.contains(key) => Ok(next.run(request).await),
-        Some(_) => {
-            warn!("Invalid API key");
-            Err(StatusCode::UNAUTHORIZED)
-        }
-        None if api_keys.is_empty() => Ok(next.run(request).await),
-        None => {
-            warn!("Missing API key");
-            Err(StatusCode::UNAUTHORIZED)
-        }
-    }
-}
 
 /// Request logging middleware.
 pub async fn request_logging(request: Request, next: Next) -> Response {
@@ -109,19 +82,75 @@ impl RateLimiter {
     }
 }
 
-/// Rate limiting middleware.
+/// Rate limiting middleware state.
+#[derive(Clone)]
+pub struct RateLimit {
+    /// Shared limiter.
+    pub limiter: RateLimiter,
+    /// Whether to trust `X-Real-IP`. Only safe behind a proxy that overwrites it.
+    pub trust_proxy: bool,
+}
+
+/// Rate limiting middleware, per client IP.
+///
+/// # Errors
+/// Returns `429 Too Many Requests` once the client exceeds its quota.
 pub async fn rate_limit(
-    rate_limiter: Arc<RateLimiter>,
+    State(state): State<RateLimit>,
     request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    // Get client IP (simplified - in production would check X-Forwarded-For)
-    let ip = "default".to_string();
+    let ip = client_ip(&request, state.trust_proxy);
 
-    if rate_limiter.check(&ip).await {
+    if state.limiter.check(&ip).await {
         Ok(next.run(request).await)
     } else {
         warn!(ip = %ip, "Rate limit exceeded");
         Err(StatusCode::TOO_MANY_REQUESTS)
+    }
+}
+
+/// Identifies the client by its address.
+fn client_ip(request: &Request, trust_proxy: bool) -> String {
+    if trust_proxy
+        && let Some(value) = request.headers().get("X-Real-IP")
+        && let Ok(value) = value.to_str()
+        && let Ok(ip) = value.trim().parse::<IpAddr>()
+    {
+        return ip.to_string();
+    }
+
+    request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map_or_else(|| "unknown".to_string(), |info| info.0.ip().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+
+    #[tokio::test]
+    async fn quota_is_per_client() {
+        let limiter = RateLimiter::new(1);
+
+        assert!(limiter.check("10.0.0.1").await);
+        assert!(!limiter.check("10.0.0.1").await);
+        assert!(limiter.check("10.0.0.2").await);
+    }
+
+    #[test]
+    fn proxy_header_is_ignored_unless_trusted() {
+        let mut request = Request::new(Body::empty());
+        request
+            .headers_mut()
+            .insert("X-Real-IP", "10.0.0.9".parse().unwrap());
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 1234))));
+
+        assert_eq!(client_ip(&request, false), "10.0.0.1");
+        assert_eq!(client_ip(&request, true), "10.0.0.9");
     }
 }

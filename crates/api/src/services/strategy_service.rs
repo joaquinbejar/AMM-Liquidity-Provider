@@ -72,11 +72,13 @@ impl StrategyService {
         }
 
         // Parse configuration
-        let dry_run = strategy
-            .config
-            .get("dry_run")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        // The server wide dry run always wins over the strategy setting
+        let dry_run = self.state.dry_run
+            || strategy
+                .config
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
 
         let auto_execute = strategy
             .config

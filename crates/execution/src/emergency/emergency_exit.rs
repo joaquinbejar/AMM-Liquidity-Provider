@@ -1,5 +1,6 @@
 //! Emergency exit procedures for positions.
 
+use crate::error::ExecutionError;
 use crate::monitor::PositionMonitor;
 use crate::transaction::TransactionManager;
 use crate::wallet::Wallet;
@@ -205,24 +206,18 @@ impl EmergencyExitManager {
     }
 
     /// Collects fees from a position.
-    async fn collect_fees(&self, position: &Pubkey) -> anyhow::Result<(u64, u64)> {
-        // TODO: Implement actual fee collection
-        info!(position = %position, "Would collect fees");
-        Ok((0, 0))
+    async fn collect_fees(&self, _position: &Pubkey) -> anyhow::Result<(u64, u64)> {
+        Err(ExecutionError::NotImplemented("Fee collection").into())
     }
 
     /// Decreases all liquidity from a position.
-    async fn decrease_all_liquidity(&self, position: &Pubkey) -> anyhow::Result<u128> {
-        // TODO: Implement actual liquidity decrease
-        info!(position = %position, "Would decrease all liquidity");
-        Ok(0)
+    async fn decrease_all_liquidity(&self, _position: &Pubkey) -> anyhow::Result<u128> {
+        Err(ExecutionError::NotImplemented("Liquidity decrease").into())
     }
 
     /// Closes a position.
-    async fn close_position(&self, position: &Pubkey) -> anyhow::Result<()> {
-        // TODO: Implement actual position close
-        info!(position = %position, "Would close position");
-        Ok(())
+    async fn close_position(&self, _position: &Pubkey) -> anyhow::Result<()> {
+        Err(ExecutionError::NotImplemented("Position close").into())
     }
 
     /// Gets the results of the last exit.
@@ -245,5 +240,31 @@ mod tests {
         let config = EmergencyExitConfig::default();
         assert!(config.collect_fees);
         assert_eq!(config.max_slippage_bps, 100);
+    }
+
+    #[tokio::test]
+    async fn exit_reports_failure_while_unimplemented() {
+        use crate::monitor::MonitorConfig;
+        use crate::transaction::TransactionConfig;
+        use clmm_lp_protocols::prelude::{RpcConfig, RpcProvider};
+
+        let provider = Arc::new(RpcProvider::new(RpcConfig::localhost()));
+        let manager = EmergencyExitManager::new(
+            Arc::new(PositionMonitor::new(
+                provider.clone(),
+                MonitorConfig::default(),
+            )),
+            Arc::new(TransactionManager::new(
+                provider,
+                TransactionConfig::default(),
+            )),
+            EmergencyExitConfig::default(),
+        );
+
+        let result = manager.exit_position(&Pubkey::new_unique()).await;
+
+        assert_eq!(result.status, ExitStatus::Failed);
+        assert!(result.liquidity_removed.is_none());
+        assert!(result.error.unwrap().contains("not implemented"));
     }
 }

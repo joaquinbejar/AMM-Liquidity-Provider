@@ -1,6 +1,7 @@
 //! Transaction manager for lifecycle handling.
 
 use super::TransactionResult;
+use crate::error::ExecutionError;
 use anyhow::Result;
 use clmm_lp_protocols::prelude::RpcProvider;
 use solana_sdk::signature::Signature;
@@ -64,6 +65,8 @@ impl TransactionManager {
                     info!(signature = %signature, "Transaction sent successfully");
                     return Ok(signature);
                 }
+                // Retrying cannot help when there is no implementation
+                Err(e) if e.is::<ExecutionError>() => return Err(e),
                 Err(e) => {
                     warn!(
                         attempt = attempt,
@@ -80,9 +83,7 @@ impl TransactionManager {
 
     /// Tries to send a transaction once.
     async fn try_send_transaction(&self, _transaction: &Transaction) -> Result<Signature> {
-        // TODO: Implement actual transaction sending
-        // For now, return a placeholder
-        Err(anyhow::anyhow!("Transaction sending not implemented"))
+        Err(ExecutionError::NotImplemented("Transaction sending").into())
     }
 
     /// Waits for transaction confirmation.
@@ -144,13 +145,7 @@ impl TransactionManager {
 
     /// Simulates a transaction.
     pub async fn simulate(&self, _transaction: &Transaction) -> Result<SimulationResult> {
-        // TODO: Implement transaction simulation
-        Ok(SimulationResult {
-            success: true,
-            logs: vec![],
-            compute_units: 0,
-            error: None,
-        })
+        Err(ExecutionError::NotImplemented("Transaction simulation").into())
     }
 }
 
@@ -165,4 +160,26 @@ pub struct SimulationResult {
     pub compute_units: u64,
     /// Error message if failed.
     pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clmm_lp_protocols::prelude::RpcConfig;
+
+    #[tokio::test]
+    async fn send_and_simulate_fail_while_unimplemented() {
+        let manager = TransactionManager::new(
+            Arc::new(RpcProvider::new(RpcConfig::localhost())),
+            TransactionConfig::default(),
+        );
+        let transaction = Transaction::default();
+
+        for err in [
+            manager.send_transaction(&transaction).await.unwrap_err(),
+            manager.simulate(&transaction).await.unwrap_err(),
+        ] {
+            assert!(err.is::<ExecutionError>());
+        }
+    }
 }

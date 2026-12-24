@@ -1,5 +1,6 @@
 //! Application state shared across handlers.
 
+use crate::auth::AuthConfig;
 use clmm_lp_execution::prelude::{
     CircuitBreaker, LifecycleTracker, PositionMonitor, StrategyExecutor, TransactionManager,
 };
@@ -53,6 +54,8 @@ impl AppState {
         let (position_tx, _) = broadcast::channel(1000);
         let (alert_tx, _) = broadcast::channel(1000);
 
+        let dry_run = api_config.dry_run;
+
         Self {
             provider,
             monitor,
@@ -64,7 +67,7 @@ impl AppState {
             alert_updates: alert_tx,
             config: api_config,
             executors: Arc::new(RwLock::new(HashMap::new())),
-            dry_run: true, // Default to dry-run for safety
+            dry_run,
         }
     }
 
@@ -97,29 +100,32 @@ impl AppState {
 /// API configuration.
 #[derive(Debug, Clone)]
 pub struct ApiConfig {
-    /// Server host.
-    pub host: String,
-    /// Server port.
-    pub port: u16,
-    /// API keys for authentication.
-    pub api_keys: Vec<String>,
-    /// Whether to enable CORS.
-    pub enable_cors: bool,
+    /// Authentication configuration.
+    pub auth: AuthConfig,
+    /// Origins allowed by CORS. Empty means same origin only.
+    pub cors_origins: Vec<String>,
+    /// Whether to allow any CORS origin. Only for local development.
+    pub cors_allow_all: bool,
     /// Request timeout in seconds.
     pub request_timeout_secs: u64,
-    /// Rate limit per minute.
+    /// Rate limit per minute and client.
     pub rate_limit_per_minute: u32,
+    /// Whether to identify clients by `X-Real-IP`, set by a trusted proxy.
+    pub trust_proxy: bool,
+    /// Whether operations are only simulated.
+    pub dry_run: bool,
 }
 
 impl Default for ApiConfig {
     fn default() -> Self {
         Self {
-            host: "0.0.0.0".to_string(),
-            port: 8080,
-            api_keys: vec![],
-            enable_cors: true,
+            auth: AuthConfig::default(),
+            cors_origins: vec![],
+            cors_allow_all: false,
             request_timeout_secs: 30,
             rate_limit_per_minute: 100,
+            trust_proxy: false,
+            dry_run: true,
         }
     }
 }
