@@ -1,4 +1,4 @@
-use crate::token::TokenAmount;
+use crate::value_objects::TokenAmount;
 use primitive_types::U256;
 
 /// Calculates the output amount for a given input amount in a constant product pool (x * y = k).
@@ -12,6 +12,9 @@ pub fn calculate_out_amount(
     reserve_out: TokenAmount,
     fee_bps: u32,
 ) -> Result<TokenAmount, &'static str> {
+    let keep_bps = 10_000u32
+        .checked_sub(fee_bps)
+        .ok_or("Fee cannot exceed 100%")?;
     let amount_in = amount_in.0;
     let reserve_in = reserve_in.0;
     let reserve_out = reserve_out.0;
@@ -24,7 +27,7 @@ pub fn calculate_out_amount(
     }
 
     let amount_in_with_fee = amount_in
-        .checked_mul(U256::from(10000 - fee_bps))
+        .checked_mul(U256::from(keep_bps))
         .ok_or("Overflow")?;
     let numerator = amount_in_with_fee
         .checked_mul(reserve_out)
@@ -59,7 +62,7 @@ pub fn calculate_spot_price(
         return Err("Reserve in is zero");
     }
 
-    Ok(r_out / r_in)
+    r_out.checked_div(r_in).ok_or("Overflow")
 }
 
 /// Calculates the constant product K
@@ -87,6 +90,12 @@ mod tests {
 
         let out = calculate_out_amount(input, r0, r1, fee).unwrap();
         assert_eq!(out.0.as_u64(), 9);
+    }
+
+    #[test]
+    fn a_fee_above_100_percent_is_an_error() {
+        let r = TokenAmount::from(1000u64);
+        assert!(calculate_out_amount(r, r, r, 10_001).is_err());
     }
 
     #[test]

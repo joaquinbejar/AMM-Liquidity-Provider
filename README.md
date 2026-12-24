@@ -97,11 +97,11 @@ graph TD
 |-------|-------------|
 | **`clmm-lp-domain`** | Core entities, value objects, CLMM math, tick calculations, and IL formulas |
 | **`clmm-lp-simulation`** | Backtesting engine, price path generators, rebalancing strategies |
-| **`clmm-lp-optimization`** | Strategy optimization with Grid Search, objective functions (PnL, Sharpe, IL) |
+| **`clmm-lp-optimization`** | Search of the best range and strategy with Monte Carlo, objective functions (PnL, Sharpe, IL) |
 | **`clmm-lp-protocols`** | Solana protocol adapters (Orca Whirlpools), RPC provider with failover |
 | **`clmm-lp-execution`** | Live monitoring, PnL tracking, alerts, wallet management, strategy execution |
-| **`clmm-lp-data`** | Data providers (Birdeye, Jupiter), caching, PostgreSQL repositories |
-| **`clmm-lp-cli`** | CLI with analyze, backtest, optimize, monitor commands. Multiple output formats |
+| **`clmm-lp-data`** | Data providers (GeckoTerminal, Birdeye, Jupiter), caching, PostgreSQL repositories |
+| **`clmm-lp-cli`** | CLI with market-data, analyze, backtest, optimize and db commands |
 | **`clmm-lp-api`** | REST API with Swagger UI, JWT auth, WebSocket support |
 
 ### Web Dashboard
@@ -153,10 +153,10 @@ The project is being built in incremental phases. **Current version: 0.3.0**
 | Phase | Name | Status | Notes |
 |-------|------|--------|-------|
 | 0 | Foundation | ✅ Complete |  |
-| 1 | Core Domain Models | 🚧 Partial | Duplicated models being unified |
-| 2 | Simulation Engine | 🚧 Partial | Price change missing from the results |
+| 1 | Core Domain Models | ✅ Complete |  |
+| 2 | Simulation Engine | ✅ Complete | Assumes the current pool liquidity: there is no public history |
 | 3 | Data Integration | 🚧 Partial | Birdeye and Jupiter sources under review |
-| 4 | Optimization Engine | 🚧 Partial | Objectives and simulators under review |
+| 4 | Optimization Engine | ✅ Complete |  |
 | 5 | CLI & Reporting | 🚧 Partial | Commands work, reports under review |
 | 6 | Database & Persistence | 🚧 Partial | API state is only in memory |
 | 7 | Blockchain Integration | 🚧 Partial | Reads work, writes are pending |
@@ -177,8 +177,8 @@ The project is being built in incremental phases. **Current version: 0.3.0**
 
 - **CLMM Mathematics**: Full implementation of concentrated liquidity math (tick ↔ price, sqrt_price, liquidity calculations)
 - **Impermanent Loss**: Precise IL calculation for concentrated positions with range boundaries
-- **Backtesting**: Simulate LP positions against historical price data with multiple rebalancing strategies
-- **Optimization**: Find optimal tick ranges using Grid Search with configurable objective functions
+- **Backtesting**: Simulate LP positions against the real price, volume, fee and liquidity of a pool, with multiple rebalancing strategies
+- **Optimization**: Compare ranges and strategies over the same random price paths, with configurable objective functions
 - **Protocol**: Orca Whirlpools
 
 ### Rebalancing Strategies
@@ -311,22 +311,16 @@ The dashboard will be available at `http://localhost:3000`.
 
 ```bash
 # Analyze a trading pair
-clmm-lp-cli analyze --symbol-a SOL --symbol-b USDC --days 30
+clmm-lp-cli analyze --symbol-a SOL --days 30
 
-# Run a backtest with periodic rebalancing
-clmm-lp-cli backtest --symbol-a SOL --symbol-b USDC \
-  --capital 10000 --lower-price 80 --upper-price 120 \
+# Backtest a strategy over the last 30 days of an Orca pool
+clmm-lp-cli backtest --pool <POOL_ADDRESS> \
+  --capital 10000 --lower 50 --upper 70 \
   --strategy periodic --rebalance-interval 24
 
-# Optimize range parameters
-clmm-lp-cli optimize --symbol-a SOL --symbol-b USDC \
+# Find the best range and strategy for a pool
+clmm-lp-cli optimize --pool <POOL_ADDRESS> \
   --capital 10000 --objective sharpe
-
-# Fetch and cache market data
-clmm-lp-cli data fetch --symbol SOL --days 90
-
-# Monitor a live position
-clmm-lp-cli monitor --position <POSITION_ADDRESS> --interval 30
 ```
 
 ### Output Formats
@@ -356,10 +350,10 @@ CLMM-Liquidity-Provider/
 │   │   ├── openapi.rs      # Swagger/OpenAPI documentation
 │   │   └── websocket.rs    # WebSocket handlers
 │   ├── cli/                # CLI application
-│   │   ├── commands/       # analyze, backtest, optimize, data, monitor
-│   │   └── output/         # table, chart, export modules
+│   │   ├── commands/       # backtest, optimize, data
+│   │   └── output/         # Reports and their formats
 │   ├── data/               # Data layer
-│   │   ├── providers/      # Birdeye, Jupiter API clients
+│   │   ├── providers/      # GeckoTerminal, Birdeye, Jupiter API clients
 │   │   ├── repositories/   # PostgreSQL repositories
 │   │   ├── cache/          # In-memory and file caching
 │   │   └── migrations/     # SQL migration files
@@ -374,14 +368,16 @@ CLMM-Liquidity-Provider/
 │   │   ├── transaction/    # Builder, manager
 │   │   └── wallet/         # Wallet management
 │   ├── optimization/       # Strategy optimization
-│   │   ├── grid_search.rs  # Grid search optimizer
-│   │   └── objectives.rs   # Objective functions
+│   │   ├── range_optimizer.rs     # Best range
+│   │   ├── parameter_optimizer.rs # Best rebalancing strategy
+│   │   └── objective.rs           # Objective functions
 │   ├── protocols/          # Blockchain adapters
 │   │   ├── orca/           # Whirlpool reader, executor
 │   │   ├── rpc/            # RPC provider with failover
 │   │   └── events/         # Event fetcher and parser
 │   └── simulation/         # Backtesting engine
-│       ├── models/         # Price path, volume, liquidity
+│       ├── engine.rs       # Single engine for backtest and optimization
+│       ├── monte_carlo.rs  # Random price paths
 │       └── strategies/     # Static, Periodic, Threshold, IL Limit
 ├── web/                    # Web Dashboard (React)
 │   ├── src/

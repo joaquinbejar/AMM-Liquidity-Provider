@@ -3,7 +3,7 @@
 //! This module provides functions for calculating fee earnings,
 //! APY projections, and breakeven analysis for LP positions.
 
-use crate::token::TokenAmount;
+use crate::value_objects::TokenAmount;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::*;
 
@@ -23,7 +23,7 @@ pub fn calculate_pool_fees(volume: TokenAmount, fee_bps: u32) -> Result<TokenAmo
     let bps = Decimal::from(fee_bps);
     let ten_thousand = Decimal::from(10000);
 
-    let fees = vol * (bps / ten_thousand);
+    let fees = vol.checked_mul(bps / ten_thousand).ok_or("Overflow")?;
 
     let fees_u128 = fees.to_u128().ok_or("Overflow")?;
     Ok(TokenAmount::from(fees_u128))

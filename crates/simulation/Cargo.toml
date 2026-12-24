@@ -14,8 +14,7 @@ clmm-lp-domain = { workspace = true }
 rand = { workspace = true }
 rand_distr = { workspace = true }
 rust_decimal = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
-primitive-types = { workspace = true }
-uuid = { workspace = true }
 rust_decimal_macros = { workspace = true }

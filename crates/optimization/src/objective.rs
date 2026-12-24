@@ -1,18 +1,18 @@
 use clmm_lp_domain::value_objects::simulation_result::SimulationResult;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::FromPrimitive;
 use std::cmp::Ordering;
 
 /// Trait for objective functions.
+///
+/// Amounts are scored as a fraction of the initial capital. Losses (IL and
+/// drawdown) are negative in the results, so they always lower a score.
 pub trait ObjectiveFunction {
     /// Evaluates the simulation result and returns a score.
     fn evaluate(&self, result: &SimulationResult) -> Decimal;
 
     /// Compares two simulation results.
     fn compare(&self, a: &SimulationResult, b: &SimulationResult) -> Ordering {
-        self.evaluate(a)
-            .partial_cmp(&self.evaluate(b))
-            .unwrap_or(Ordering::Equal)
+        self.evaluate(a).cmp(&self.evaluate(b))
     }
 
     /// Returns the name of the objective function.
@@ -25,7 +25,7 @@ pub struct MaximizeNetPnL;
 
 impl ObjectiveFunction for MaximizeNetPnL {
     fn evaluate(&self, result: &SimulationResult) -> Decimal {
-        result.net_pnl
+        result.per_capital(result.net_pnl)
     }
 
     fn name(&self) -> &'static str {
@@ -39,7 +39,7 @@ pub struct MaximizeFees;
 
 impl ObjectiveFunction for MaximizeFees {
     fn evaluate(&self, result: &SimulationResult) -> Decimal {
-        result.total_fees_earned
+        result.per_capital(result.total_fees_earned)
     }
 
     fn name(&self) -> &'static str {
@@ -48,9 +48,11 @@ impl ObjectiveFunction for MaximizeFees {
 }
 
 /// Objective function to maximize Sharpe Ratio.
+///
+/// Results without volatility get the lowest score.
 #[derive(Debug, Clone, Copy)]
 pub struct MaximizeSharpeRatio {
-    /// Risk-free rate.
+    /// Annual risk-free rate, as a fraction.
     pub risk_free_rate: Decimal,
 }
 
@@ -72,18 +74,9 @@ impl MaximizeSharpeRatio {
 
 impl ObjectiveFunction for MaximizeSharpeRatio {
     fn evaluate(&self, result: &SimulationResult) -> Decimal {
-        // Use sharpe_ratio if available, otherwise calculate from PnL/drawdown
-        if let Some(sharpe) = result.sharpe_ratio {
-            return sharpe;
-        }
-
-        // Simplified Sharpe: (Return - RiskFree) / Risk
-        // Use max_drawdown as risk proxy
-        if result.max_drawdown.is_zero() {
-            return result.net_pnl - self.risk_free_rate;
-        }
-
-        (result.net_pnl - self.risk_free_rate) / result.max_drawdown
+        result
+            .sharpe_ratio(self.risk_free_rate)
+            .unwrap_or(Decimal::MIN)
     }
 
     fn name(&self) -> &'static str {
@@ -94,7 +87,7 @@ impl ObjectiveFunction for MaximizeSharpeRatio {
 /// Objective function to minimize IL while maintaining minimum fees.
 #[derive(Debug, Clone, Copy)]
 pub struct MinimizeIL {
-    /// Minimum acceptable fees.
+    /// Minimum acceptable fees, as a fraction of the capital.
     pub min_fees: Decimal,
 }
 
@@ -117,12 +110,11 @@ impl MinimizeIL {
 impl ObjectiveFunction for MinimizeIL {
     fn evaluate(&self, result: &SimulationResult) -> Decimal {
         // Penalize if fees are below minimum
-        if result.total_fees_earned < self.min_fees {
+        if result.per_capital(result.total_fees_earned) < self.min_fees {
             return Decimal::MIN;
         }
 
-        // Return negative IL (so minimizing IL = maximizing score)
-        -result.total_il
+        result.per_capital(result.total_il)
     }
 
     fn name(&self) -> &'static str {
@@ -169,8 +161,7 @@ impl RiskAdjustedReturn {
 
 impl ObjectiveFunction for RiskAdjustedReturn {
     fn evaluate(&self, result: &SimulationResult) -> Decimal {
-        // Score = PnL - (risk_weight * max_drawdown)
-        result.net_pnl - (self.risk_weight * result.max_drawdown)
+        result.per_capital(result.net_pnl) + self.risk_weight * result.max_drawdown
     }
 
     fn name(&self) -> &'static str {
@@ -192,11 +183,11 @@ pub struct CompositeWeights {
     pub pnl_weight: Decimal,
     /// Weight for fees.
     pub fees_weight: Decimal,
-    /// Weight for IL (negative = penalize).
+    /// Weight for IL. Positive penalizes losses.
     pub il_weight: Decimal,
     /// Weight for time in range.
     pub time_in_range_weight: Decimal,
-    /// Weight for drawdown (negative = penalize).
+    /// Weight for drawdown. Positive penalizes losses.
     pub drawdown_weight: Decimal,
 }
 
@@ -205,9 +196,9 @@ impl Default for CompositeWeights {
         Self {
             pnl_weight: Decimal::ONE,
             fees_weight: Decimal::ZERO,
-            il_weight: Decimal::from_f64(-0.5).unwrap(),
+            il_weight: Decimal::new(5, 1),
             time_in_range_weight: Decimal::ZERO,
-            drawdown_weight: Decimal::from_f64(-0.3).unwrap(),
+            drawdown_weight: Decimal::new(3, 1),
         }
     }
 }
@@ -238,9 +229,9 @@ impl ObjectiveFunction for CompositeObjective {
     fn evaluate(&self, result: &SimulationResult) -> Decimal {
         let w = &self.weights;
 
-        w.pnl_weight * result.net_pnl
-            + w.fees_weight * result.total_fees_earned
-            + w.il_weight * result.total_il
+        w.pnl_weight * result.per_capital(result.net_pnl)
+            + w.fees_weight * result.per_capital(result.total_fees_earned)
+            + w.il_weight * result.per_capital(result.total_il)
             + w.time_in_range_weight * result.time_in_range_percentage
             + w.drawdown_weight * result.max_drawdown
     }
@@ -253,119 +244,73 @@ impl ObjectiveFunction for CompositeObjective {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_decimal_macros::dec;
 
-    fn create_test_result() -> SimulationResult {
+    fn result() -> SimulationResult {
         SimulationResult {
-            final_position_value: Decimal::from(1100),
-            total_fees_earned: Decimal::from(50),
-            total_il: Decimal::from(20),
-            net_pnl: Decimal::from(30),
-            max_drawdown: Decimal::from(10),
-            time_in_range_percentage: Decimal::from(75),
-            sharpe_ratio: Some(Decimal::from(2)),
+            initial_value: dec!(1000),
+            final_position_value: dec!(1030),
+            total_fees_earned: dec!(50),
+            total_il: dec!(-20),
+            net_pnl: dec!(30),
+            max_drawdown: dec!(-0.1),
+            time_in_range_percentage: dec!(0.75),
+            annual_return: dec!(0.36),
+            annual_volatility: Some(dec!(0.2)),
         }
     }
 
     #[test]
-    fn test_maximize_net_pnl() {
-        let obj = MaximizeNetPnL;
-        let result = create_test_result();
-        assert_eq!(obj.evaluate(&result), Decimal::from(30));
-        assert_eq!(obj.name(), "MaximizeNetPnL");
+    fn scores_are_fractions_of_the_capital() {
+        let result = result();
+        assert_eq!(MaximizeNetPnL.evaluate(&result), dec!(0.03));
+        assert_eq!(MaximizeFees.evaluate(&result), dec!(0.05));
+        assert_eq!(MaximizeTimeInRange.evaluate(&result), dec!(0.75));
+        assert_eq!(MinimizeIL::default().evaluate(&result), dec!(-0.02));
+        assert_eq!(
+            RiskAdjustedReturn::new(dec!(2)).evaluate(&result),
+            dec!(-0.17)
+        );
+        // 0.03 - 0.5 * 0.02 - 0.3 * 0.1
+        assert_eq!(CompositeObjective::new().evaluate(&result), dec!(-0.01));
     }
 
     #[test]
-    fn test_maximize_fees() {
-        let obj = MaximizeFees;
-        let result = create_test_result();
-        assert_eq!(obj.evaluate(&result), Decimal::from(50));
-    }
-
-    #[test]
-    fn test_maximize_sharpe_ratio() {
-        let obj = MaximizeSharpeRatio::default();
-        let result = create_test_result();
-        // Should use the sharpe_ratio field
-        assert_eq!(obj.evaluate(&result), Decimal::from(2));
-    }
-
-    #[test]
-    fn test_maximize_sharpe_ratio_fallback() {
-        let obj = MaximizeSharpeRatio::default();
-        let result = SimulationResult {
-            final_position_value: Decimal::from(1100),
-            total_fees_earned: Decimal::from(50),
-            total_il: Decimal::from(20),
-            net_pnl: Decimal::from(30),
-            max_drawdown: Decimal::from(10),
-            time_in_range_percentage: Decimal::from(75),
-            sharpe_ratio: None,
+    fn a_larger_loss_always_scores_less() {
+        let better = result();
+        let worse = SimulationResult {
+            total_il: dec!(-40),
+            max_drawdown: dec!(-0.3),
+            ..result()
         };
-        // Should calculate: 30 / 10 = 3
-        assert_eq!(obj.evaluate(&result), Decimal::from(3));
+        let objectives: [&dyn ObjectiveFunction; 3] = [
+            &MinimizeIL::default(),
+            &RiskAdjustedReturn::default(),
+            &CompositeObjective::new(),
+        ];
+        for objective in objectives {
+            let order = objective.compare(&better, &worse);
+            assert_eq!(order, Ordering::Greater, "{}", objective.name());
+        }
     }
 
     #[test]
-    fn test_minimize_il() {
-        let obj = MinimizeIL::new(Decimal::from(10));
-        let result = create_test_result();
-        // Fees (50) >= min_fees (10), so return -IL = -20
-        assert_eq!(obj.evaluate(&result), Decimal::from(-20));
-    }
+    fn sharpe_needs_volatility() {
+        let objective = MaximizeSharpeRatio::new(dec!(0.06));
+        assert_eq!(objective.evaluate(&result()), dec!(1.5));
 
-    #[test]
-    fn test_minimize_il_penalty() {
-        let obj = MinimizeIL::new(Decimal::from(100));
-        let result = create_test_result();
-        // Fees (50) < min_fees (100), so return MIN
-        assert_eq!(obj.evaluate(&result), Decimal::MIN);
-    }
-
-    #[test]
-    fn test_maximize_time_in_range() {
-        let obj = MaximizeTimeInRange;
-        let result = create_test_result();
-        assert_eq!(obj.evaluate(&result), Decimal::from(75));
-    }
-
-    #[test]
-    fn test_risk_adjusted_return() {
-        let obj = RiskAdjustedReturn::new(Decimal::from(2));
-        let result = create_test_result();
-        // 30 - (2 * 10) = 10
-        assert_eq!(obj.evaluate(&result), Decimal::from(10));
-    }
-
-    #[test]
-    fn test_composite_objective() {
-        let obj = CompositeObjective::with_weights(CompositeWeights {
-            pnl_weight: Decimal::ONE,
-            fees_weight: Decimal::ZERO,
-            il_weight: Decimal::ZERO,
-            time_in_range_weight: Decimal::ZERO,
-            drawdown_weight: Decimal::ZERO,
-        });
-        let result = create_test_result();
-        // Only PnL with weight 1
-        assert_eq!(obj.evaluate(&result), Decimal::from(30));
-    }
-
-    #[test]
-    fn test_objective_compare() {
-        let obj = MaximizeNetPnL;
-
-        let result_a = SimulationResult {
-            net_pnl: Decimal::from(30),
-            ..create_test_result()
+        let flat = SimulationResult {
+            annual_volatility: None,
+            ..result()
         };
+        assert_eq!(objective.evaluate(&flat), Decimal::MIN);
+    }
 
-        let result_b = SimulationResult {
-            net_pnl: Decimal::from(20),
-            ..create_test_result()
-        };
-
-        assert_eq!(obj.compare(&result_a, &result_b), Ordering::Greater);
-        assert_eq!(obj.compare(&result_b, &result_a), Ordering::Less);
-        assert_eq!(obj.compare(&result_a, &result_a), Ordering::Equal);
+    #[test]
+    fn minimum_fees_discard_a_result() {
+        assert_eq!(
+            MinimizeIL::new(dec!(0.06)).evaluate(&result()),
+            Decimal::MIN
+        );
     }
 }

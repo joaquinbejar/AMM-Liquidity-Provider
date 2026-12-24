@@ -1,14 +1,7 @@
-//! Output formatting for CLI.
-//!
-//! This module provides rich output formatting including tables,
-//! charts, and export functionality.
+//! Reports of the CLI and their formats.
 
-pub mod chart;
-pub mod export;
+mod document;
 mod reports;
-pub mod table;
 
-pub use chart::*;
-pub use export::*;
-pub use reports::{AnalysisReport, BacktestReport, OptimizationReport, RangeCandidate};
-pub use table::*;
+pub use document::{Document, Section, write_report};
+pub use reports::{BacktestReport, OptimizationReport, RangeRow, StrategyRow};

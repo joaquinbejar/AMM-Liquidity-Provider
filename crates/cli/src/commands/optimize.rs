@@ -1,219 +1,167 @@
-//! Optimize command implementation.
-//!
-//! Provides optimization functionality for finding optimal
-//! LP position parameters.
+//! Search of the best range and strategy for a pool.
 
-use crate::output::{OptimizationReport, RangeCandidate, print_optimization_report};
-use anyhow::Result;
+use super::pool_market::{Costs, PoolMarket, to_decimal};
+use crate::output::{OptimizationReport, RangeRow, StrategyRow, write_report};
+use anyhow::{Result, bail};
+use clap::ValueEnum;
+use clmm_lp_domain::prelude::{Price, PriceRange};
 use clmm_lp_optimization::prelude::*;
+use clmm_lp_simulation::prelude::*;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::FromPrimitive;
-use tracing::info;
+use std::path::PathBuf;
 
 /// Arguments for the optimize command.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, clap::Args)]
 pub struct OptimizeArgs {
-    /// Token A symbol.
-    pub symbol_a: String,
-    /// Token B symbol.
-    pub symbol_b: String,
-    /// Current price.
-    pub current_price: Decimal,
-    /// Volatility estimate (annual).
-    pub volatility: f64,
-    /// Initial capital.
+    /// Address of the Orca pool
+    #[arg(long)]
+    pub pool: String,
+
+    /// Days of history to measure the volatility and the volume
+    #[arg(short, long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+    pub days: u64,
+
+    /// Days that the position will be open
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=365))]
+    pub horizon: u64,
+
+    /// Capital, in token B
+    #[arg(long, default_value = "1000")]
     pub capital: Decimal,
-    /// Optimization objective.
-    pub objective: ObjectiveType,
-    /// Number of top candidates to show.
-    pub top_n: usize,
-    /// Output format.
-    pub format: OutputFormat,
+
+    /// Optimization objective
+    #[arg(long, value_enum, default_value_t = ObjectiveArg::Pnl)]
+    pub objective: ObjectiveArg,
+
+    /// Number of random price paths
+    #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u64).range(1..=100_000))]
+    pub iterations: u64,
+
+    /// Seed of the random paths. The same seed gives the same result
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+
+    /// Number of ranges and strategies to show
+    #[arg(long, default_value_t = 5)]
+    pub top: usize,
+
+    /// Costs of the rebalances
+    #[command(flatten)]
+    pub costs: Costs,
+
+    /// Also save the report to a file: .json, .csv, .html or .md
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
 }
 
-/// Optimization objective type.
-#[derive(Debug, Clone, Copy, Default)]
-pub enum ObjectiveType {
-    /// Maximize net PnL.
-    #[default]
+/// Optimization objective.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ObjectiveArg {
+    /// Maximize net PnL
     Pnl,
-    /// Maximize fees.
+    /// Maximize fees earned
     Fees,
-    /// Maximize Sharpe ratio.
+    /// Maximize the Sharpe ratio
     Sharpe,
-    /// Minimize IL.
-    MinIL,
-    /// Maximize time in range.
+    /// Minimize impermanent loss
+    MinIl,
+    /// Maximize the time in range
     TimeInRange,
 }
 
-/// Output format.
-#[derive(Debug, Clone, Copy, Default)]
-pub enum OutputFormat {
-    /// Human-readable table.
-    #[default]
-    Table,
-    /// JSON format.
-    Json,
-    /// CSV format.
-    Csv,
-}
-
-impl Default for OptimizeArgs {
-    fn default() -> Self {
-        Self {
-            symbol_a: "SOL".to_string(),
-            symbol_b: "USDC".to_string(),
-            current_price: Decimal::from(100),
-            volatility: 0.5,
-            capital: Decimal::from(1000),
-            objective: ObjectiveType::Pnl,
-            top_n: 5,
-            format: OutputFormat::Table,
+impl ObjectiveArg {
+    fn build(self) -> Box<dyn ObjectiveFunction> {
+        match self {
+            Self::Pnl => Box::new(MaximizeNetPnL),
+            Self::Fees => Box::new(MaximizeFees),
+            Self::Sharpe => Box::new(MaximizeSharpeRatio::default()),
+            Self::MinIl => Box::new(MinimizeIL::default()),
+            Self::TimeInRange => Box::new(MaximizeTimeInRange),
         }
     }
 }
 
 /// Runs the optimize command.
 pub async fn run_optimize(args: OptimizeArgs) -> Result<()> {
-    info!(
-        "Optimizing {}/{} position at price {}",
-        args.symbol_a, args.symbol_b, args.current_price
-    );
-    info!(
-        "Objective: {:?}, Volatility: {:.1}%",
-        args.objective,
-        args.volatility * 100.0
-    );
+    let market = PoolMarket::load(&args.pool, args.days).await?;
+    println!("Simulating {} price paths...", args.iterations);
+    let report = optimize(&args, &market)?;
+    write_report(&report, &report.document(), args.output.as_deref())
+}
 
-    // Create optimization config
-    let config = OptimizationConfig::new()
-        .with_iterations(100)
-        .with_steps(30)
-        .with_volatility(args.volatility)
-        .with_price(args.current_price);
+fn optimize(args: &OptimizeArgs, pool: &PoolMarket) -> Result<OptimizationReport> {
+    let volatility = pool.volatility()?;
+    let hourly_volume = pool.mean_volume();
+    let objective = args.objective.build();
 
-    // Create optimizer
-    let optimizer = AnalyticalOptimizer::new();
-
-    // Run optimization based on objective
-    let candidates = match args.objective {
-        ObjectiveType::Pnl => optimizer.optimize(&config, &MaximizeNetPnL),
-        ObjectiveType::Fees => optimizer.optimize(&config, &MaximizeFees),
-        ObjectiveType::Sharpe => optimizer.optimize(&config, &MaximizeSharpeRatio::default()),
-        ObjectiveType::MinIL => optimizer.optimize(&config, &MinimizeIL::default()),
-        ObjectiveType::TimeInRange => optimizer.optimize(&config, &MaximizeTimeInRange),
+    let model = GeometricBrownianMotion {
+        initial_price: pool.price,
+        drift: 0.0,
+        volatility,
+        time_step: 1.0 / (365.0 * 24.0),
     };
+    let steps = args.horizon as usize * 24;
+    let market = Market {
+        price: pool.price,
+        paths: &MonteCarlo::new(&model, steps, args.iterations as usize, args.seed),
+        volume: &ConstantVolume(hourly_volume),
+        liquidity: &pool.liquidity,
+    };
+    // The optimizers set the range
+    let any_range = PriceRange::new(Price::new(pool.price), Price::new(pool.price));
+    let config = pool.config(args.capital, any_range, args.costs);
 
-    // Convert to report format
-    let range_candidates: Vec<RangeCandidate> = candidates
-        .iter()
-        .take(args.top_n)
-        .enumerate()
-        .map(|(i, c)| {
-            let lower = args.current_price * (Decimal::ONE - c.range_width);
-            let upper = args.current_price * (Decimal::ONE + c.range_width);
+    let ranges = RangeOptimizer::default().optimize(&market, &config, &*objective)?;
+    let Some(best) = ranges.first() else {
+        bail!("No range meets the limits: the price moves too much for this horizon");
+    };
+    let strategies =
+        ParameterOptimizer::default().optimize(&market, &config, best.width, &*objective)?;
 
-            RangeCandidate {
-                rank: i + 1,
-                range_width_pct: c.range_width * Decimal::from(100),
-                lower_price: lower,
-                upper_price: upper,
-                expected_fees: c.expected_fees,
-                expected_il: c.expected_il,
-                expected_pnl: c.net_pnl,
-                time_in_range: c.time_in_range,
-                score: c.score,
-            }
-        })
-        .collect();
+    let mut assumptions = pool.assumptions(args.costs);
+    assumptions.push(format!(
+        "The price moves at random with the volatility of the last {} days, without trend. \
+         The volume is always the mean of those days.",
+        args.days
+    ));
 
-    // Also run parameter optimization for the best range
-    let best_width = candidates
-        .first()
-        .map(|c| c.range_width)
-        .unwrap_or(Decimal::from_f64(0.10).unwrap());
-
-    let param_optimizer = ParameterOptimizer::new();
-
-    let threshold_candidates =
-        param_optimizer.optimize_threshold(&config, best_width, &MaximizeNetPnL);
-    let periodic_candidates =
-        param_optimizer.optimize_periodic(&config, best_width, &MaximizeNetPnL);
-
-    let best_threshold = threshold_candidates
-        .first()
-        .map(|c| StrategyRecommendation {
-            strategy_type: "Threshold".to_string(),
-            params: format!(
-                "price_threshold={:.1}%, il_threshold={:.1}%",
-                c.params.price_threshold * Decimal::from(100),
-                c.params.il_threshold * Decimal::from(100)
-            ),
-            expected_rebalances: c.expected_rebalances,
-            score: c.score,
-        });
-
-    let best_periodic = periodic_candidates.first().map(|c| StrategyRecommendation {
-        strategy_type: "Periodic".to_string(),
-        params: format!("interval={}h", c.params.interval),
-        expected_rebalances: c.expected_rebalances,
-        score: c.score,
-    });
-
-    let report = OptimizationReport {
-        pair: format!("{}/{}", args.symbol_a, args.symbol_b),
-        current_price: args.current_price,
-        volatility: Decimal::from_f64(args.volatility).unwrap(),
+    Ok(OptimizationReport {
+        pool: pool.pool.clone(),
+        symbol_a: pool.symbol_a.clone(),
+        symbol_b: pool.symbol_b.clone(),
+        current_price: pool.price,
+        volatility: to_decimal(volatility)?,
+        hourly_volume,
         capital: args.capital,
-        objective: format!("{:?}", args.objective),
-        candidates: range_candidates,
-        strategy_recommendations: vec![best_threshold, best_periodic]
-            .into_iter()
-            .flatten()
+        horizon_days: args.horizon,
+        objective: objective.name().to_string(),
+        ranges: ranges
+            .iter()
+            .take(args.top)
+            .map(|c| RangeRow {
+                width: c.width,
+                lower: c.range.lower_price.value,
+                upper: c.range.upper_price.value,
+                fees: c.result.mean.total_fees_earned,
+                impermanent_loss: c.result.mean.total_il,
+                net_pnl: c.result.mean.net_pnl,
+                worst_net_pnl: c.result.var_95_net_pnl,
+                time_in_range: c.result.mean.time_in_range_percentage,
+                sharpe_ratio: c.result.mean.sharpe_ratio(Decimal::ZERO),
+            })
             .collect(),
-    };
-
-    // Output the report
-    match args.format {
-        OutputFormat::Table => print_optimization_report(&report),
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
-        OutputFormat::Csv => print_csv_optimization(&report),
-    }
-
-    Ok(())
-}
-
-/// Strategy recommendation from parameter optimization.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct StrategyRecommendation {
-    /// Strategy type name.
-    pub strategy_type: String,
-    /// Strategy parameters.
-    pub params: String,
-    /// Expected number of rebalances.
-    pub expected_rebalances: u32,
-    /// Optimization score.
-    pub score: Decimal,
-}
-
-/// Prints optimization report in CSV format.
-fn print_csv_optimization(report: &OptimizationReport) {
-    println!(
-        "rank,width_pct,lower,upper,expected_fees,expected_il,expected_pnl,time_in_range,score"
-    );
-    for c in &report.candidates {
-        println!(
-            "{},{},{},{},{},{},{},{},{}",
-            c.rank,
-            c.range_width_pct,
-            c.lower_price,
-            c.upper_price,
-            c.expected_fees,
-            c.expected_il,
-            c.expected_pnl,
-            c.time_in_range,
-            c.score
-        );
-    }
+        strategies: strategies
+            .iter()
+            .take(args.top)
+            .map(|c| StrategyRow {
+                strategy: c.strategy.to_string(),
+                rebalances: c.result.mean_rebalances,
+                cost: c.result.mean_rebalance_cost,
+                fees: c.result.mean.total_fees_earned,
+                net_pnl: c.result.mean.net_pnl,
+                worst_net_pnl: c.result.var_95_net_pnl,
+            })
+            .collect(),
+        assumptions,
+    })
 }

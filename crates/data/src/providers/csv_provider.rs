@@ -132,7 +132,8 @@ impl MarketDataProvider for CsvProvider {
                 vol_dec / close_dec
             };
 
-            let vol_amount = Amount::from_decimal(vol_token, token_a.decimals);
+            let vol_amount = Amount::from_decimal(vol_token, token_a.decimals)
+                .with_context(|| format!("Invalid volume in line {line_num}"))?;
 
             candles.push(PriceCandle {
                 token_a: token_a.clone(),
@@ -181,7 +182,7 @@ pub fn write_candles_to_csv(candles: &[PriceCandle], filepath: &std::path::Path)
             candle.high.value,
             candle.low.value,
             candle.close.value,
-            candle.volume_token_a.to_decimal()
+            candle.volume_token_a.to_decimal().unwrap_or_default()
         )?;
     }
 
@@ -287,7 +288,7 @@ mod tests {
             high: Price::new(Decimal::from(101)),
             low: Price::new(Decimal::from(99)),
             close: Price::new(Decimal::from(100)),
-            volume_token_a: Amount::from_decimal(Decimal::from(1000), 9),
+            volume_token_a: Amount::from_decimal(Decimal::from(1000), 9).unwrap(),
         }];
 
         write_candles_to_csv(&candles, &csv_path).unwrap();

@@ -1,178 +1,172 @@
+use crate::constraints::PositionConstraints;
+use crate::market::Market;
 use crate::objective::ObjectiveFunction;
-use clmm_lp_domain::entities::position::Position;
-use clmm_lp_domain::value_objects::OptimizationResult;
-use clmm_lp_domain::value_objects::price::Price;
 use clmm_lp_domain::value_objects::price_range::PriceRange;
-use clmm_lp_domain::value_objects::simulation_result::SimulationResult;
-use clmm_lp_simulation::liquidity::ConstantLiquidity;
-use clmm_lp_simulation::monte_carlo::MonteCarloRunner;
-use clmm_lp_simulation::volume::ConstantVolume;
+use clmm_lp_simulation::prelude::*;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::*;
+use std::cmp::Reverse;
 
 /// Optimizer for finding the best price range.
+#[derive(Debug, Clone)]
 pub struct RangeOptimizer {
-    /// Number of iterations for Monte Carlo.
-    pub iterations: usize,
-    /// Number of steps per iteration.
-    pub steps: usize,
-    /// Time step in years.
-    pub time_step: f64,
+    /// Widths to try, as a fraction of the price (0.10 is ±5%).
+    pub widths: Vec<Decimal>,
+    /// Limits for the range and its results.
+    pub constraints: PositionConstraints,
+}
+
+/// A range with its simulated results.
+#[derive(Debug, Clone)]
+pub struct RangeCandidate {
+    /// Width as a fraction of the price.
+    pub width: Decimal,
+    /// Price range.
+    pub range: PriceRange,
+    /// Results over all the price paths.
+    pub result: AggregateResult,
+    /// Score of the objective function.
+    pub score: Decimal,
+}
+
+impl Default for RangeOptimizer {
+    fn default() -> Self {
+        Self {
+            widths: [1, 2, 5, 10, 20, 30, 50, 100]
+                .map(|percent| Decimal::new(percent, 2))
+                .to_vec(),
+            constraints: PositionConstraints::default(),
+        }
+    }
 }
 
 impl RangeOptimizer {
-    /// Creates a new RangeOptimizer.
-    pub fn new(iterations: usize, steps: usize, time_step: f64) -> Self {
-        Self {
-            iterations,
-            steps,
-            time_step,
-        }
-    }
-
-    /// Optimizes the price range for a given position.
-    #[allow(clippy::too_many_arguments)]
-    pub fn optimize<O: ObjectiveFunction>(
+    /// Simulates each width without rebalancing, and returns those that meet
+    /// the constraints, best first. The range of `config` is not used.
+    ///
+    /// # Errors
+    /// Returns an error if the capital is out of bounds or a simulation fails.
+    pub fn optimize(
         &self,
-        base_position: Position,
-        current_price: Decimal,
-        volatility: f64,
-        drift: f64,
-        volume: ConstantVolume,
-        pool_liquidity: u128,
-        fee_rate: Decimal,
-        objective: O,
-    ) -> OptimizationResult {
-        // Candidate widths: 1%, 2%, 5%, 10%, 20%, 50%
-        let widths = vec![0.01, 0.02, 0.05, 0.10, 0.20, 0.50];
+        market: &Market<'_>,
+        config: &SimulationConfig,
+        objective: &dyn ObjectiveFunction,
+    ) -> Result<Vec<RangeCandidate>, SimulationError> {
+        if !self.constraints.is_valid_capital(config.initial_capital) {
+            return Err(SimulationError::Invalid("Capital out of bounds"));
+        }
 
-        let mut best_result: Option<(SimulationResult, PriceRange)> = None;
-        let mut best_score = Decimal::MIN;
-
-        // Assume 1000 USD capital for estimation
-        let _capital = Decimal::from(1000);
-        let liquidity_model = ConstantLiquidity::new(pool_liquidity);
-
-        for width in widths {
-            let lower_mult = Decimal::from_f64(1.0 - width).unwrap();
-            let upper_mult = Decimal::from_f64(1.0 + width).unwrap();
-
-            let lower_price = current_price * lower_mult;
-            let upper_price = current_price * upper_mult;
-
-            let range = PriceRange::new(Price::new(lower_price), Price::new(upper_price));
-
-            // Estimate Liquidity L for this range given Capital
-            // Narrower range -> Higher L
-            // Approximation: L = Capital / (Width_factor)
-            // For simplicity, let's use L = 1 / width (relative to 1000 base)
-            // Real calc is complex, this proxy ensures narrower ranges get higher fees.
-            let width_dec = Decimal::from_f64(width).unwrap();
-            let liquidity_proxy = (Decimal::from(1000) / width_dec).to_u128().unwrap_or(1000);
-
-            let mut candidate_position = base_position.clone();
-            candidate_position.range = Some(range.clone());
-            candidate_position.liquidity_amount = liquidity_proxy;
-
-            let mut runner = MonteCarloRunner {
-                position: candidate_position,
-                volume_model: volume.clone(),
-                liquidity_model: liquidity_model.clone(),
-                fee_rate,
-                initial_price: current_price,
-                drift,
-                volatility,
-                time_step: self.time_step,
-                steps: self.steps,
-                iterations: self.iterations,
-            };
-
-            let agg_result = runner.run();
-
-            let sim_result = SimulationResult {
-                final_position_value: Decimal::ZERO,
-                total_fees_earned: agg_result.mean_fees,
-                total_il: agg_result.mean_il,
-                net_pnl: agg_result.mean_net_pnl,
-                max_drawdown: Decimal::ZERO,
-                time_in_range_percentage: Decimal::ZERO,
-                sharpe_ratio: None,
-            };
-
-            let score = objective.evaluate(&sim_result);
-
-            if score > best_score {
-                best_score = score;
-                best_result = Some((sim_result, range));
+        let mut candidates = Vec::new();
+        for &width in &self.widths {
+            if !self.constraints.is_valid_range_width(width) {
+                continue;
+            }
+            let result = market.simulate(config, width, &StaticRange)?;
+            if self.constraints.accepts(&result) {
+                candidates.push(RangeCandidate {
+                    width,
+                    range: market.range(width),
+                    score: objective.evaluate(&result.mean),
+                    result,
+                });
             }
         }
 
-        let (best_sim, best_range) = best_result.expect("No candidates evaluated");
-
-        OptimizationResult {
-            recommended_range: best_range,
-            expected_pnl: best_sim.net_pnl,
-            expected_fees: best_sim.total_fees_earned,
-            expected_il: best_sim.total_il,
-            sharpe_ratio: best_sim.sharpe_ratio,
-        }
+        candidates.sort_by_key(|c| Reverse(c.score));
+        Ok(candidates)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::objective::MaximizeNetPnL;
-    use clmm_lp_domain::entities::position::{Position, PositionId};
-    use clmm_lp_domain::enums::PositionStatus;
-    use clmm_lp_domain::value_objects::amount::Amount;
-    use primitive_types::U256;
-    use uuid::Uuid;
+    use crate::objective::{MaximizeFees, MaximizeNetPnL, MaximizeSharpeRatio, MinimizeIL};
+    use clmm_lp_domain::value_objects::price::Price;
+    use rust_decimal_macros::dec;
 
-    fn create_dummy_position() -> Position {
-        Position {
-            id: PositionId(Uuid::new_v4()),
-            pool_address: "pool1".to_string(),
-            owner_address: "owner1".to_string(),
-            liquidity_amount: 0, // will be overwritten
-            deposited_amount_a: Amount::new(U256::zero(), 6),
-            deposited_amount_b: Amount::new(U256::zero(), 6),
-            current_amount_a: Amount::new(U256::zero(), 6),
-            current_amount_b: Amount::new(U256::zero(), 6),
-            unclaimed_fees_a: Amount::new(U256::zero(), 6),
-            unclaimed_fees_b: Amount::new(U256::zero(), 6),
-            range: None,
-            opened_at: 0,
-            status: PositionStatus::Open,
-        }
+    pub(crate) fn paths(volatility: f64) -> MonteCarlo {
+        let model = GeometricBrownianMotion {
+            initial_price: dec!(100),
+            drift: 0.0,
+            volatility,
+            time_step: 1.0 / 365.0,
+        };
+        MonteCarlo::new(&model, 30, 40, 1)
+    }
+
+    pub(crate) fn config() -> SimulationConfig {
+        // The optimizers replace the range
+        let range = PriceRange::new(Price::new(dec!(0)), Price::new(dec!(0)));
+        SimulationConfig::new(dec!(1000), range).with_step_duration(86_400)
+    }
+
+    fn optimize(
+        volatility: f64,
+        volume: Decimal,
+        objective: &dyn ObjectiveFunction,
+    ) -> Vec<RangeCandidate> {
+        let optimizer = RangeOptimizer {
+            constraints: PositionConstraints::default()
+                .with_max_il(dec!(1))
+                .with_min_time_in_range(dec!(0)),
+            ..Default::default()
+        };
+        let market = Market {
+            price: dec!(100),
+            paths: &paths(volatility),
+            volume: &ConstantVolume(volume),
+            liquidity: &ConstantLiquidity(dec!(10_000)),
+        };
+        optimizer.optimize(&market, &config(), objective).unwrap()
     }
 
     #[test]
-    fn test_optimization_recommends_range() {
-        let optimizer = RangeOptimizer::new(10, 5, 1.0 / 365.0);
-        let position = create_dummy_position();
-        let volume = ConstantVolume::from_amount(Amount::new(U256::from(1000000), 6));
-        let current_price = Decimal::from(100);
-        let pool_liquidity = 100_000_000;
-        let fee_rate = Decimal::from_f64(0.003).unwrap();
+    fn candidates_are_ranked_by_the_objective() {
+        let candidates = optimize(0.5, dec!(10_000), &MaximizeSharpeRatio::default());
 
-        // Low volatility, optimize for PnL
-        // Should prefer narrower range because fees > IL (with high volume/liquidity ratio assumption)
-        // But our fee model is simple.
-        let result = optimizer.optimize(
-            position,
-            current_price,
-            0.1, // 10% vol
-            0.0,
-            volume,
-            pool_liquidity,
-            fee_rate,
-            MaximizeNetPnL,
+        assert_eq!(candidates.len(), 8);
+        assert!(candidates.windows(2).all(|w| w[0].score >= w[1].score));
+    }
+
+    #[test]
+    fn a_calm_market_prefers_narrower_ranges() {
+        let calm = optimize(0.05, dec!(100_000), &MaximizeNetPnL);
+        let wild = optimize(1.5, dec!(100_000), &MaximizeNetPnL);
+        assert!(calm[0].width < wild[0].width);
+    }
+
+    #[test]
+    fn less_loss_means_a_wider_range() {
+        let candidates = optimize(0.5, dec!(10_000), &MinimizeIL::default());
+        assert_eq!(candidates[0].width, dec!(1));
+        assert!(candidates[0].result.mean.total_il <= Decimal::ZERO);
+    }
+
+    #[test]
+    fn constraints_discard_candidates() {
+        let market = Market {
+            price: dec!(100),
+            paths: &paths(0.8),
+            volume: &ConstantVolume(dec!(10_000)),
+            liquidity: &ConstantLiquidity(dec!(10_000)),
+        };
+        let optimizer = RangeOptimizer {
+            constraints: PositionConstraints::default().with_min_time_in_range(dec!(0.8)),
+            ..Default::default()
+        };
+
+        let candidates = optimizer
+            .optimize(&market, &config(), &MaximizeFees)
+            .unwrap();
+
+        assert!(!candidates.is_empty() && candidates.len() < 8);
+        assert!(
+            candidates
+                .iter()
+                .all(|c| c.result.mean.time_in_range_percentage >= dec!(0.8))
         );
 
-        assert!(result.expected_pnl > Decimal::MIN);
-        // Check recommended range is valid
-        assert!(result.recommended_range.lower_price.value < current_price);
-        assert!(result.recommended_range.upper_price.value > current_price);
+        let mut poor = config();
+        poor.initial_capital = dec!(1);
+        assert!(optimizer.optimize(&market, &poor, &MaximizeFees).is_err());
     }
 }

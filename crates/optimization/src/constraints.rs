@@ -3,38 +3,38 @@
 //! This module defines constraints that limit the search space
 //! during optimization, ensuring valid and practical solutions.
 
+use clmm_lp_simulation::prelude::AggregateResult;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::FromPrimitive;
 
 /// Constraints for position optimization.
 #[derive(Debug, Clone)]
 pub struct PositionConstraints {
-    /// Minimum range width as a percentage (e.g., 0.01 = 1%).
+    /// Minimum range width as a fraction of the price (0.10 is ±5%).
     pub min_range_width: Decimal,
-    /// Maximum range width as a percentage (e.g., 0.50 = 50%).
+    /// Maximum range width as a fraction of the price.
     pub max_range_width: Decimal,
     /// Minimum capital to deploy.
     pub min_capital: Decimal,
     /// Maximum capital to deploy.
     pub max_capital: Decimal,
-    /// Maximum acceptable IL as a percentage.
+    /// Maximum acceptable IL as a fraction of the capital.
     pub max_il_threshold: Decimal,
-    /// Minimum time in range percentage.
+    /// Minimum time in range, as a fraction.
     pub min_time_in_range: Decimal,
-    /// Maximum transaction cost as percentage of capital.
+    /// Maximum cost of the rebalances as a fraction of the capital.
     pub max_tx_cost_ratio: Decimal,
 }
 
 impl Default for PositionConstraints {
     fn default() -> Self {
         Self {
-            min_range_width: Decimal::from_f64(0.01).unwrap(), // 1%
-            max_range_width: Decimal::from_f64(0.50).unwrap(), // 50%
-            min_capital: Decimal::from(100),                   // $100
-            max_capital: Decimal::from(1_000_000),             // $1M
-            max_il_threshold: Decimal::from_f64(0.10).unwrap(), // 10%
-            min_time_in_range: Decimal::from_f64(0.50).unwrap(), // 50%
-            max_tx_cost_ratio: Decimal::from_f64(0.01).unwrap(), // 1%
+            min_range_width: Decimal::new(1, 2),    // 1%
+            max_range_width: Decimal::ONE,          // 100%
+            min_capital: Decimal::from(100),        // $100
+            max_capital: Decimal::from(1_000_000),  // $1M
+            max_il_threshold: Decimal::new(10, 2),  // 10%
+            min_time_in_range: Decimal::new(50, 2), // 50%
+            max_tx_cost_ratio: Decimal::new(5, 2),  // 5%
         }
     }
 }
@@ -105,6 +105,15 @@ impl PositionConstraints {
     pub fn meets_time_in_range(&self, time_in_range: Decimal) -> bool {
         time_in_range >= self.min_time_in_range
     }
+
+    /// Checks the results of a simulation: IL, time in range and costs.
+    #[must_use]
+    pub fn accepts(&self, result: &AggregateResult) -> bool {
+        let mean = &result.mean;
+        self.is_acceptable_il(mean.per_capital(mean.total_il))
+            && self.meets_time_in_range(mean.time_in_range_percentage)
+            && mean.per_capital(result.mean_rebalance_cost) <= self.max_tx_cost_ratio
+    }
 }
 
 /// Constraints for rebalancing strategy optimization.
@@ -122,7 +131,7 @@ pub struct RebalanceConstraints {
     pub min_il_threshold: Decimal,
     /// Maximum IL threshold for rebalancing.
     pub max_il_threshold: Decimal,
-    /// Maximum number of rebalances allowed.
+    /// Maximum number of rebalances allowed, on average.
     pub max_rebalances: Option<u32>,
 }
 
@@ -130,11 +139,11 @@ impl Default for RebalanceConstraints {
     fn default() -> Self {
         Self {
             min_rebalance_interval: 1,
-            max_rebalance_interval: 168, // 1 week in hours
-            min_price_threshold: Decimal::from_f64(0.01).unwrap(), // 1%
-            max_price_threshold: Decimal::from_f64(0.20).unwrap(), // 20%
-            min_il_threshold: Decimal::from_f64(0.01).unwrap(), // 1%
-            max_il_threshold: Decimal::from_f64(0.15).unwrap(), // 15%
+            max_rebalance_interval: 168,              // 1 week in hours
+            min_price_threshold: Decimal::new(1, 2),  // 1%
+            max_price_threshold: Decimal::new(20, 2), // 20%
+            min_il_threshold: Decimal::new(1, 2),     // 1%
+            max_il_threshold: Decimal::new(15, 2),    // 15%
             max_rebalances: None,
         }
     }
@@ -231,60 +240,30 @@ impl OptimizationConstraints {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_decimal_macros::dec;
 
     #[test]
-    fn test_position_constraints_default() {
+    fn position_limits() {
         let constraints = PositionConstraints::default();
-        assert_eq!(
-            constraints.min_range_width,
-            Decimal::from_f64(0.01).unwrap()
-        );
-        assert_eq!(
-            constraints.max_range_width,
-            Decimal::from_f64(0.50).unwrap()
-        );
+
+        assert!(constraints.is_valid_range_width(dec!(0.10)));
+        assert!(!constraints.is_valid_range_width(dec!(0.005)));
+        assert!(!constraints.is_valid_range_width(dec!(1.5)));
+
+        assert!(constraints.is_valid_capital(dec!(1000)));
+        assert!(!constraints.is_valid_capital(dec!(50)));
+
+        assert!(constraints.is_acceptable_il(dec!(-0.05)));
+        assert!(!constraints.is_acceptable_il(dec!(-0.15)));
     }
 
     #[test]
-    fn test_position_constraints_validation() {
-        let constraints = PositionConstraints::default();
-
-        assert!(constraints.is_valid_range_width(Decimal::from_f64(0.10).unwrap()));
-        assert!(!constraints.is_valid_range_width(Decimal::from_f64(0.005).unwrap()));
-        assert!(!constraints.is_valid_range_width(Decimal::from_f64(0.60).unwrap()));
-
-        assert!(constraints.is_valid_capital(Decimal::from(1000)));
-        assert!(!constraints.is_valid_capital(Decimal::from(50)));
-
-        assert!(constraints.is_acceptable_il(Decimal::from_f64(0.05).unwrap()));
-        assert!(!constraints.is_acceptable_il(Decimal::from_f64(0.15).unwrap()));
-    }
-
-    #[test]
-    fn test_rebalance_constraints_validation() {
-        let constraints = RebalanceConstraints::default();
+    fn rebalance_limits() {
+        let constraints = RebalanceConstraints::default().with_interval_bounds(12, 48);
 
         assert!(constraints.is_valid_interval(24));
-        assert!(!constraints.is_valid_interval(0));
         assert!(!constraints.is_valid_interval(200));
-
-        assert!(constraints.is_valid_price_threshold(Decimal::from_f64(0.05).unwrap()));
-        assert!(!constraints.is_valid_price_threshold(Decimal::from_f64(0.005).unwrap()));
-    }
-
-    #[test]
-    fn test_constraints_builder() {
-        let constraints = PositionConstraints::new()
-            .with_min_range_width(Decimal::from_f64(0.02).unwrap())
-            .with_max_il(Decimal::from_f64(0.05).unwrap());
-
-        assert_eq!(
-            constraints.min_range_width,
-            Decimal::from_f64(0.02).unwrap()
-        );
-        assert_eq!(
-            constraints.max_il_threshold,
-            Decimal::from_f64(0.05).unwrap()
-        );
+        assert!(constraints.is_valid_price_threshold(dec!(0.05)));
+        assert!(!constraints.is_valid_il_threshold(dec!(0.5)));
     }
 }

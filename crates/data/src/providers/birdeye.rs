@@ -1,7 +1,7 @@
 //! Birdeye API provider for market data.
 
 use crate::MarketDataProvider;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use clmm_lp_domain::entities::price_candle::PriceCandle;
 use clmm_lp_domain::entities::token::Token;
@@ -129,9 +129,10 @@ impl MarketDataProvider for BirdeyeProvider {
                     vol_usd / close
                 };
 
-                let vol_amount = Amount::from_decimal(vol_token, token_a.decimals);
+                let vol_amount = Amount::from_decimal(vol_token, token_a.decimals)
+                    .context("Birdeye returned an invalid volume")?;
 
-                PriceCandle {
+                Ok(PriceCandle {
                     token_a: token_a.clone(),
                     token_b: token_b.clone(),
                     start_timestamp: item.unix_time,
@@ -141,9 +142,9 @@ impl MarketDataProvider for BirdeyeProvider {
                     low: Price::new(low),
                     close: Price::new(close),
                     volume_token_a: vol_amount,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
 
         Ok(candles)
     }

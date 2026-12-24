@@ -5,11 +5,13 @@ pub mod prelude;
 
 /// Optimization constraints.
 pub mod constraints;
+/// Market conditions shared by all the candidates.
+pub mod market;
 /// Optimization objectives.
 pub mod objective;
-/// General optimizer logic.
-pub mod optimizer;
-/// Parameter optimization logic.
+/// Rebalancing strategy optimization.
 pub mod parameter_optimizer;
 /// Range optimization logic.
 pub mod range_optimizer;
+/// Rebalancing strategies to choose from.
+pub mod strategy_choice;
