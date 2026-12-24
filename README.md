@@ -160,8 +160,8 @@ The project is being built in incremental phases. **Current version: 0.3.0**
 | 4 | Optimization Engine | 🚧 Partial | Objectives and simulators under review |
 | 5 | CLI & Reporting | 🚧 Partial | Commands work, reports under review |
 | 6 | Database & Persistence | 🚧 Partial | API state is only in memory |
-| 7 | Blockchain Integration | 🚧 Partial | Account layouts under review |
-| 8 | Live Monitoring | 🚧 Partial | Not connected to the API |
+| 7 | Blockchain Integration | 🚧 Partial | Reads work, writes are pending |
+| 8 | Live Monitoring | 🚧 Partial | Works, but the PnL start is lost on restart |
 | 9 | Transaction Execution | ❌ Not implemented | Returns an explicit error |
 | 10 | Strategy Automation | 🚧 Partial | Decisions only, dry run |
 | 11 | REST API | 🚧 Partial | Auth, roles and rate limiting ready |
@@ -201,10 +201,9 @@ The project is being built in incremental phases. **Current version: 0.3.0**
 
 ### Live Monitoring
 
-- **Position Tracking**: Real-time position state from on-chain
-- **PnL Calculation**: Entry value, current value, fees, IL, net PnL, APY
-- **Alert System**: Configurable rules for range exit, IL thresholds, PnL targets
-- **Multi-Channel Notifications**: Console, file, webhook
+- **Wallet Tracking**: Read only. Set `TRACKED_WALLETS` and the API follows every Whirlpool position of those wallets (not the ones inside bundles)
+- **PnL Calculation**: Value, fees and IL in USD, with the real token amounts. PnL counts since tracking started, or since the last liquidity change, because the chain does not store the entry price
+- **Alerts**: Range exit and entry, IL and pending fees, by Telegram, Discord or webhook
 
 ### REST API
 
@@ -458,7 +457,9 @@ DRY_RUN=true
 
 # Data Providers
 BIRDEYE_API_KEY=your-birdeye-api-key
-JUPITER_API_URL=https://price.jup.ag/v4
+
+# Wallet tracking (addresses only, never private keys)
+TRACKED_WALLETS=
 
 # Logging
 RUST_LOG=info,clmm_lp=debug

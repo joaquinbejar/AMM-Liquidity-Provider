@@ -1,5 +1,6 @@
 //! API request and response models.
 
+use clmm_lp_execution::prelude::{MonitoredPosition, PositionPnL};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -60,11 +61,13 @@ pub struct PositionResponse {
     pub liquidity: String,
     /// Whether position is in range.
     pub in_range: bool,
-    /// Current value in USD.
-    #[schema(value_type = String)]
-    pub value_usd: Decimal,
-    /// PnL details.
-    pub pnl: PnLResponse,
+    /// Current value in USD, without fees. Missing until there are prices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub value_usd: Option<Decimal>,
+    /// PnL details. Missing until there are prices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pnl: Option<PnLResponse>,
     /// Position status.
     pub status: PositionStatus,
     /// Created timestamp.
@@ -72,15 +75,31 @@ pub struct PositionResponse {
     pub created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// PnL response.
+/// PnL response. It counts from `tracked_since`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PnLResponse {
-    /// Unrealized PnL in USD.
+    /// Start of the PnL: when tracking began, or the last liquidity change.
+    #[schema(value_type = Option<String>)]
+    pub tracked_since: Option<chrono::DateTime<chrono::Utc>>,
+    /// Time of the prices used.
+    #[schema(value_type = Option<String>)]
+    pub valued_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Value in USD at `tracked_since`.
+    #[schema(value_type = String)]
+    pub entry_value_usd: Decimal,
+    /// Unrealized PnL in USD, without fees.
     #[schema(value_type = String)]
     pub unrealized_pnl_usd: Decimal,
-    /// Unrealized PnL percentage.
+    /// Unrealized PnL percentage, without fees.
     #[schema(value_type = String)]
     pub unrealized_pnl_pct: Decimal,
+    /// Uncollected fees (token A).
+    pub pending_fees_a: u64,
+    /// Uncollected fees (token B).
+    pub pending_fees_b: u64,
+    /// Uncollected fees in USD.
+    #[schema(value_type = String)]
+    pub pending_fees_usd: Decimal,
     /// Fees earned (token A).
     pub fees_earned_a: u64,
     /// Fees earned (token B).
@@ -88,7 +107,7 @@ pub struct PnLResponse {
     /// Fees earned in USD.
     #[schema(value_type = String)]
     pub fees_earned_usd: Decimal,
-    /// Impermanent loss percentage.
+    /// Impermanent loss percentage (-5 is a 5% loss).
     #[schema(value_type = String)]
     pub il_pct: Decimal,
     /// Net PnL in USD.
@@ -97,6 +116,59 @@ pub struct PnLResponse {
     /// Net PnL percentage.
     #[schema(value_type = String)]
     pub net_pnl_pct: Decimal,
+}
+
+impl PnLResponse {
+    /// Converts a PnL, or `None` if the position was never valued.
+    #[must_use]
+    pub fn from_pnl(pnl: &PositionPnL) -> Option<Self> {
+        pnl.valued_at?;
+        let unrealized = pnl.current_value_usd - pnl.entry_value_usd;
+        let unrealized_pct = unrealized
+            .checked_div(pnl.entry_value_usd)
+            .unwrap_or_default()
+            * Decimal::ONE_HUNDRED;
+
+        Some(Self {
+            tracked_since: pnl.tracked_since,
+            valued_at: pnl.valued_at,
+            entry_value_usd: pnl.entry_value_usd,
+            unrealized_pnl_usd: unrealized,
+            unrealized_pnl_pct: unrealized_pct,
+            pending_fees_a: pnl.pending_fees_a,
+            pending_fees_b: pnl.pending_fees_b,
+            pending_fees_usd: pnl.pending_fees_usd,
+            fees_earned_a: pnl.fees_earned_a,
+            fees_earned_b: pnl.fees_earned_b,
+            fees_earned_usd: pnl.fees_usd,
+            il_pct: pnl.il_pct * Decimal::ONE_HUNDRED,
+            net_pnl_usd: pnl.net_pnl_usd,
+            net_pnl_pct: pnl.net_pnl_pct,
+        })
+    }
+}
+
+impl From<&MonitoredPosition> for PositionResponse {
+    fn from(position: &MonitoredPosition) -> Self {
+        let pnl = PnLResponse::from_pnl(&position.pnl);
+        Self {
+            address: position.address.to_string(),
+            pool_address: position.pool.to_string(),
+            owner: position.on_chain.owner.map(|o| o.to_string()),
+            tick_lower: position.on_chain.tick_lower,
+            tick_upper: position.on_chain.tick_upper,
+            liquidity: position.on_chain.liquidity.to_string(),
+            in_range: position.in_range,
+            value_usd: pnl.as_ref().map(|_| position.pnl.current_value_usd),
+            pnl,
+            status: if position.in_range {
+                PositionStatus::Active
+            } else {
+                PositionStatus::OutOfRange
+            },
+            created_at: None,
+        }
+    }
 }
 
 /// Position status.
@@ -338,6 +410,8 @@ pub struct PortfolioAnalyticsResponse {
     pub total_il_pct: Decimal,
     /// Number of active positions.
     pub active_positions: u32,
+    /// Positions without prices, not included in the totals.
+    pub unvalued_positions: u32,
     /// Number of positions in range.
     pub positions_in_range: u32,
     /// Best performing position.

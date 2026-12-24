@@ -10,6 +10,7 @@ export default function Positions() {
   const { data, isLoading, refetch } = useQuery({
     queryKey: ['positions'],
     queryFn: getPositions,
+    refetchInterval: 30000,
   })
 
   const positions = data?.positions || []
@@ -39,7 +40,7 @@ export default function Positions() {
             <div className="text-center py-8 text-muted-foreground">Loading...</div>
           ) : positions.length === 0 ? (
             <div className="text-center py-8 text-muted-foreground">
-              No positions found. Open your first position to get started.
+              No positions found. Check TRACKED_WALLETS in the backend configuration.
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -51,7 +52,7 @@ export default function Positions() {
                     <th className="pb-3 font-medium">Range</th>
                     <th className="pb-3 font-medium text-right">Value</th>
                     <th className="pb-3 font-medium text-right">PnL</th>
-                    <th className="pb-3 font-medium text-right">Fees</th>
+                    <th className="pb-3 font-medium text-right">Pending Fees</th>
                     <th className="pb-3 font-medium text-center">Status</th>
                   </tr>
                 </thead>
@@ -75,32 +76,32 @@ export default function Positions() {
                         </span>
                       </td>
                       <td className="py-4 text-right font-medium">
-                        {formatUSD(position.value_usd)}
+                        {position.value_usd ? formatUSD(position.value_usd) : 'No price'}
                       </td>
                       <td className={`py-4 text-right ${
-                        parseFloat(position.pnl.net_pnl_pct) >= 0 ? 'text-green-500' : 'text-red-500'
+                        parseFloat(position.pnl?.net_pnl_pct ?? '0') >= 0 ? 'text-green-500' : 'text-red-500'
                       }`}>
-                        {formatPercent(position.pnl.net_pnl_pct)}
+                        {position.pnl ? formatPercent(position.pnl.net_pnl_pct) : 'N/A'}
                       </td>
                       <td className="py-4 text-right text-green-500">
-                        {formatUSD(position.pnl.fees_earned_usd)}
+                        {position.pnl ? formatUSD(position.pnl.pending_fees_usd) : 'N/A'}
                       </td>
                       <td className="py-4 text-center">
                         <span className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-full text-xs font-medium ${
                           position.status === 'active' 
                             ? 'bg-green-500/10 text-green-500' 
-                            : position.status === 'pending'
+                            : position.status === 'pending' || position.status === 'out_of_range'
                             ? 'bg-yellow-500/10 text-yellow-500'
                             : 'bg-muted text-muted-foreground'
                         }`}>
                           <span className={`h-1.5 w-1.5 rounded-full ${
                             position.status === 'active' 
                               ? 'bg-green-500' 
-                              : position.status === 'pending'
+                              : position.status === 'pending' || position.status === 'out_of_range'
                               ? 'bg-yellow-500'
                               : 'bg-muted-foreground'
                           }`} />
-                          {position.status}
+                          {position.status.replace(/_/g, ' ')}
                         </span>
                       </td>
                     </tr>

@@ -31,3 +31,4 @@ bs58 = "0.5"
 
 [dev-dependencies]
 rust_decimal_macros = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

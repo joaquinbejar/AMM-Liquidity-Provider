@@ -12,36 +12,18 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { getPortfolioAnalytics, getPositions, getHealth } from '@/lib/api'
 import { formatUSD, formatPercent } from '@/lib/utils'
-import {
-  LineChart,
-  Line,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
-} from 'recharts'
-
-// Mock chart data - in production this would come from API
-const chartData = [
-  { time: '00:00', value: 10000 },
-  { time: '04:00', value: 10200 },
-  { time: '08:00', value: 10150 },
-  { time: '12:00', value: 10400 },
-  { time: '16:00', value: 10350 },
-  { time: '20:00', value: 10500 },
-  { time: '24:00', value: 10450 },
-]
 
 export default function Dashboard() {
   const { data: analytics, isLoading: analyticsLoading } = useQuery({
     queryKey: ['portfolio-analytics'],
     queryFn: getPortfolioAnalytics,
+    refetchInterval: 30000,
   })
 
   const { data: positionsData, isLoading: positionsLoading } = useQuery({
     queryKey: ['positions'],
     queryFn: getPositions,
+    refetchInterval: 30000,
   })
 
   const { data: health } = useQuery({
@@ -51,7 +33,7 @@ export default function Dashboard() {
   })
 
   const positions = positionsData?.positions || []
-  const activePositions = positions.filter(p => p.status === 'active')
+  const activePositions = positions.filter(p => p.status === 'active' || p.status === 'out_of_range')
 
   return (
     <div className="space-y-6">
@@ -78,6 +60,7 @@ export default function Dashboard() {
             </div>
             <p className="text-xs text-muted-foreground">
               {analytics?.active_positions || 0} active positions
+              {analytics?.unvalued_positions ? `, ${analytics.unvalued_positions} without price` : ''}
             </p>
           </CardContent>
         </Card>
@@ -113,7 +96,7 @@ export default function Dashboard() {
               {analyticsLoading ? '...' : formatUSD(analytics?.total_fees_usd || '0')}
             </div>
             <p className="text-xs text-muted-foreground">
-              Lifetime earnings
+              Since tracking started
             </p>
           </CardContent>
         </Card>
@@ -125,46 +108,14 @@ export default function Dashboard() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold text-yellow-500">
-              {analyticsLoading ? '...' : formatUSD(analytics?.total_il_usd || '0')}
+              {analyticsLoading ? '...' : formatPercent(analytics?.total_il_pct || '0')}
             </div>
             <p className="text-xs text-muted-foreground">
-              Unrealized IL
+              Average per position
             </p>
           </CardContent>
         </Card>
       </div>
-
-      {/* Chart */}
-      <Card>
-        <CardHeader>
-          <CardTitle>Portfolio Value (24h)</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <div className="h-[300px]">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={chartData}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#333" />
-                <XAxis dataKey="time" stroke="#888" />
-                <YAxis stroke="#888" />
-                <Tooltip 
-                  contentStyle={{ 
-                    backgroundColor: '#1a1a1a', 
-                    border: '1px solid #333',
-                    borderRadius: '8px'
-                  }}
-                />
-                <Line 
-                  type="monotone" 
-                  dataKey="value" 
-                  stroke="#22c55e" 
-                  strokeWidth={2}
-                  dot={false}
-                />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
-        </CardContent>
-      </Card>
 
       {/* Active Positions */}
       <Card>
@@ -201,13 +152,15 @@ export default function Dashboard() {
                   </div>
                   <div className="text-right">
                     <div className="font-medium">
-                      {formatUSD(position.value_usd)}
+                      {position.value_usd ? formatUSD(position.value_usd) : 'No price'}
                     </div>
-                    <div className={`text-sm ${
-                      parseFloat(position.pnl.net_pnl_pct) >= 0 ? 'text-green-500' : 'text-red-500'
-                    }`}>
-                      {formatPercent(position.pnl.net_pnl_pct)}
-                    </div>
+                    {position.pnl && (
+                      <div className={`text-sm ${
+                        parseFloat(position.pnl.net_pnl_pct) >= 0 ? 'text-green-500' : 'text-red-500'
+                      }`}>
+                        {formatPercent(position.pnl.net_pnl_pct)}
+                      </div>
+                    )}
                   </div>
                   <div className={`h-2 w-2 rounded-full ${position.in_range ? 'bg-green-500' : 'bg-yellow-500'}`} />
                 </Link>

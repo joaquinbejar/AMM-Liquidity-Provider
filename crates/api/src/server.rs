@@ -6,13 +6,16 @@ use crate::middleware::{RateLimit, RateLimiter, rate_limit, request_logging};
 use crate::openapi::ApiDoc;
 use crate::routes::create_versioned_router;
 use crate::state::{ApiConfig, AppState};
+use crate::tracking::TrackingConfig;
 use anyhow::Context;
 use axum::{
     Router,
     http::{HeaderName, HeaderValue, Method, header},
     middleware,
 };
+use clmm_lp_execution::prelude::MonitorConfig;
 use clmm_lp_protocols::prelude::RpcConfig;
+use rust_decimal::Decimal;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::time::Duration;
@@ -102,9 +105,63 @@ impl ServerConfig {
                 )?,
                 trust_proxy: parse_var(&get, "API_TRUST_PROXY", api.trust_proxy)?,
                 dry_run: parse_var(&get, "DRY_RUN", api.dry_run)?,
+                tracking: tracking_from_vars(&get)?,
             },
         })
     }
+}
+
+/// Loads the tracking configuration.
+fn tracking_from_vars(get: &impl Fn(&str) -> Option<String>) -> anyhow::Result<TrackingConfig> {
+    let wallets = parse_list(get("TRACKED_WALLETS"))
+        .iter()
+        .map(|w| {
+            w.parse()
+                .map_err(|_| anyhow::anyhow!("TRACKED_WALLETS has an invalid address: {w}"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let default = MonitorConfig::default();
+    let il_enabled = parse_var(get, "ALERT_ON_IL_THRESHOLD", true)?;
+    let il_percent = |name: &str, default: Option<Decimal>| -> anyhow::Result<Option<Decimal>> {
+        let default = default.unwrap_or_default() * Decimal::ONE_HUNDRED;
+        let percent = parse_var(get, name, default)?;
+        Ok((il_enabled && percent > Decimal::ZERO).then(|| percent / Decimal::ONE_HUNDRED))
+    };
+
+    let telegram = match (get("TELEGRAM_BOT_TOKEN"), get("TELEGRAM_CHAT_ID")) {
+        (Some(token), Some(chat)) => Some((token, chat)),
+        (None, None) => None,
+        _ => anyhow::bail!("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set together"),
+    };
+
+    Ok(TrackingConfig {
+        wallets,
+        monitor: MonitorConfig {
+            poll_interval_secs: parse_var(
+                get,
+                "MONITOR_INTERVAL_SECS",
+                default.poll_interval_secs,
+            )?,
+            alerts_enabled: default.alerts_enabled,
+            il_warning_threshold: il_percent(
+                "ALERT_IL_THRESHOLD_PCT",
+                default.il_warning_threshold,
+            )?,
+            il_critical_threshold: il_percent(
+                "ALERT_IL_CRITICAL_PCT",
+                default.il_critical_threshold,
+            )?,
+            range_exit_alert: parse_var(get, "ALERT_ON_OUT_OF_RANGE", default.range_exit_alert)?,
+            pending_fees_alert_usd: Some(parse_var(get, "ALERT_PENDING_FEES_USD", Decimal::ZERO)?)
+                .filter(|usd| *usd > Decimal::ZERO),
+        },
+        jupiter_api_key: get("JUPITER_API_KEY"),
+        jupiter_api_url: get("JUPITER_API_URL"),
+        telegram,
+        discord_webhook_url: get("DISCORD_WEBHOOK_URL"),
+        webhook_url: get("WEBHOOK_URL"),
+    })
 }
 
 /// Splits a comma separated value, ignoring empty items.
@@ -208,16 +265,30 @@ impl ApiServer {
         }
 
         let router = self.build_router()?;
+        let monitor = self.state.monitor.clone();
+        let breaker = self.state.circuit_breaker.clone();
         let listener = TcpListener::bind((self.config.host.as_str(), self.config.port)).await?;
 
         info!(address = %listener.local_addr()?, "Starting API server");
 
-        axum::serve(
+        let tracking = if monitor.wallets().is_empty() {
+            warn!("TRACKED_WALLETS is not set: no position will be tracked");
+            None
+        } else {
+            Some(tokio::spawn(async move { monitor.run(&breaker).await }))
+        };
+
+        let served = axum::serve(
             listener,
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(shutdown_signal)
-        .await?;
+        .await;
+
+        if let Some(task) = tracking {
+            task.abort();
+        }
+        served?;
 
         info!("API server stopped");
 
@@ -345,6 +416,42 @@ mod tests {
             several.rpc_config.all_endpoints(),
             ["https://a", "https://b", "https://c"]
         );
+    }
+
+    #[test]
+    fn tracking_is_read_from_the_environment() {
+        let wallet = "So11111111111111111111111111111111111111112";
+        let vars = [
+            ("API_KEYS", KEYS),
+            ("TRACKED_WALLETS", wallet),
+            ("ALERT_IL_THRESHOLD_PCT", "2.0"),
+            ("ALERT_PENDING_FEES_USD", "25"),
+            ("TELEGRAM_BOT_TOKEN", "bot-secret"),
+            ("TELEGRAM_CHAT_ID", "42"),
+        ];
+        let config = config(&vars).unwrap();
+        let tracking = &config.api_config.tracking;
+
+        assert_eq!(tracking.wallets[0].to_string(), wallet);
+        assert_eq!(
+            tracking.monitor.il_warning_threshold,
+            Some(Decimal::new(2, 2))
+        );
+        assert_eq!(
+            tracking.monitor.pending_fees_alert_usd,
+            Some(Decimal::from(25))
+        );
+        assert!(!format!("{config:?}").contains("bot-secret"));
+    }
+
+    #[test]
+    fn incomplete_tracking_is_an_error() {
+        for (name, value) in [
+            ("TRACKED_WALLETS", "not-a-wallet"),
+            ("TELEGRAM_BOT_TOKEN", "bot-secret"),
+        ] {
+            assert!(config(&[("API_KEYS", KEYS), (name, value)]).is_err());
+        }
     }
 
     #[test]

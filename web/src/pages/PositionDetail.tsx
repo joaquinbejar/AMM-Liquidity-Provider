@@ -14,6 +14,7 @@ export default function PositionDetail() {
     queryKey: ['position', address],
     queryFn: () => getPosition(address!),
     enabled: !!address,
+    refetchInterval: 30000,
   })
 
   const closeMutation = useMutation({
@@ -87,24 +88,39 @@ export default function PositionDetail() {
             <CardTitle>Performance</CardTitle>
           </CardHeader>
           <CardContent className="space-y-4">
-            <div className="flex justify-between">
-              <span className="text-muted-foreground">Value</span>
-              <span className="font-bold">{formatUSD(position.value_usd)}</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-muted-foreground">Net PnL</span>
-              <span className={parseFloat(position.pnl.net_pnl_pct) >= 0 ? 'text-green-500' : 'text-red-500'}>
-                {formatUSD(position.pnl.net_pnl_usd)} ({formatPercent(position.pnl.net_pnl_pct)})
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-muted-foreground">Fees Earned</span>
-              <span className="text-green-500">{formatUSD(position.pnl.fees_earned_usd)}</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-muted-foreground">Impermanent Loss</span>
-              <span className="text-yellow-500">{formatPercent(position.pnl.il_pct)}</span>
-            </div>
+            {!position.pnl && (
+              <p className="text-muted-foreground">No USD prices for these tokens yet.</p>
+            )}
+            {position.pnl && (
+              <>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Value</span>
+                  <span className="font-bold">{formatUSD(position.value_usd ?? '0')}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Net PnL</span>
+                  <span className={parseFloat(position.pnl.net_pnl_pct) >= 0 ? 'text-green-500' : 'text-red-500'}>
+                    {formatUSD(position.pnl.net_pnl_usd)} ({formatPercent(position.pnl.net_pnl_pct)})
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Fees Earned</span>
+                  <span className="text-green-500">{formatUSD(position.pnl.fees_earned_usd)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Pending Fees</span>
+                  <span className="text-green-500">{formatUSD(position.pnl.pending_fees_usd)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Impermanent Loss</span>
+                  <span className="text-yellow-500">{formatPercent(position.pnl.il_pct)}</span>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  PnL, earned fees and IL count since {formatDate(position.pnl.tracked_since)}, when
+                  tracking started or the liquidity last changed. Prices from {formatDate(position.pnl.valued_at)}.
+                </p>
+              </>
+            )}
           </CardContent>
         </Card>
       </div>

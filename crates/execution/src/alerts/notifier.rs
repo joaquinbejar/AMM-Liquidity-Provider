@@ -91,15 +91,7 @@ impl Notifier for WebhookNotifier {
             "alert": alert,
         });
 
-        // reqwest errors include the URL, so strip it before propagating them
-        self.client
-            .post(&self.url)
-            .timeout(Duration::from_secs(10))
-            .json(&payload)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(reqwest::Error::without_url)?;
+        post_json(&self.client, &self.url, &payload).await?;
 
         info!(alert_id = %alert.id, "Webhook notification sent");
 
@@ -109,6 +101,93 @@ impl Notifier for WebhookNotifier {
     fn name(&self) -> &str {
         "webhook"
     }
+}
+
+/// Telegram notifier - sends alerts to a chat through a bot.
+pub struct TelegramNotifier {
+    /// Method URL. It includes the bot token: never log it.
+    url: String,
+    /// Destination chat.
+    chat_id: String,
+    /// HTTP client.
+    client: reqwest::Client,
+}
+
+impl TelegramNotifier {
+    /// Creates a new Telegram notifier.
+    pub fn new(bot_token: &str, chat_id: impl Into<String>) -> Self {
+        Self {
+            url: format!("https://api.telegram.org/bot{bot_token}/sendMessage"),
+            chat_id: chat_id.into(),
+            client: reqwest::Client::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl Notifier for TelegramNotifier {
+    async fn notify(&self, alert: &Alert) -> anyhow::Result<()> {
+        let payload = serde_json::json!({
+            "chat_id": self.chat_id,
+            "text": alert.format(),
+            "disable_web_page_preview": true,
+        });
+        post_json(&self.client, &self.url, &payload).await
+    }
+
+    fn name(&self) -> &str {
+        "telegram"
+    }
+}
+
+/// Discord notifier - sends alerts to a channel webhook.
+pub struct DiscordNotifier {
+    /// Webhook URL. It includes a secret token: never log it.
+    url: String,
+    /// HTTP client.
+    client: reqwest::Client,
+}
+
+impl DiscordNotifier {
+    /// Creates a new Discord notifier.
+    pub fn new(webhook_url: impl Into<String>) -> Self {
+        Self {
+            url: webhook_url.into(),
+            client: reqwest::Client::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl Notifier for DiscordNotifier {
+    async fn notify(&self, alert: &Alert) -> anyhow::Result<()> {
+        let payload = serde_json::json!({
+            "content": alert.format(),
+            "allowed_mentions": {"parse": []},
+        });
+        post_json(&self.client, &self.url, &payload).await
+    }
+
+    fn name(&self) -> &str {
+        "discord"
+    }
+}
+
+/// Posts a JSON payload. Errors never include the URL, which usually has a secret.
+async fn post_json(
+    client: &reqwest::Client,
+    url: &str,
+    payload: &serde_json::Value,
+) -> anyhow::Result<()> {
+    client
+        .post(url)
+        .timeout(Duration::from_secs(10))
+        .json(payload)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(reqwest::Error::without_url)?;
+    Ok(())
 }
 
 /// Multi-channel notifier that sends to multiple channels.
@@ -173,5 +252,62 @@ mod tests {
         let err = notifier.notify(&alert).await.unwrap_err();
 
         assert!(!format!("{err:?}").contains("secret-token"));
+    }
+
+    /// Answers one request with `status` and returns its body.
+    async fn serve_once(status: &str) -> (String, tokio::task::JoinHandle<serde_json::Value>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/secret-token", listener.local_addr().unwrap());
+        let response = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut chunk = [0; 4096];
+                let read = stream.read(&mut chunk).await.unwrap();
+                request.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some((_, body)) = text.split_once("\r\n\r\n")
+                    && let Ok(json) = serde_json::from_str(body)
+                {
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                    return json;
+                }
+                assert!(read > 0, "connection closed without a body");
+            }
+        });
+        (url, server)
+    }
+
+    #[tokio::test]
+    async fn telegram_and_discord_send_the_alert() {
+        let alert = Alert::new(AlertLevel::Info, AlertType::RangeEntry, "Test alert");
+
+        let (url, server) = serve_once("200 OK").await;
+        let telegram = TelegramNotifier {
+            url,
+            ..TelegramNotifier::new("token", "42")
+        };
+        telegram.notify(&alert).await.unwrap();
+        let body = server.await.unwrap();
+        assert_eq!(body["chat_id"], "42");
+        assert_eq!(body["text"], alert.format());
+
+        let (url, server) = serve_once("204 No Content").await;
+        DiscordNotifier::new(url).notify(&alert).await.unwrap();
+        assert_eq!(server.await.unwrap()["content"], alert.format());
+    }
+
+    #[tokio::test]
+    async fn rejected_messages_are_errors() {
+        let alert = Alert::new(AlertLevel::Info, AlertType::RangeEntry, "Test alert");
+        let (url, _server) = serve_once("401 Unauthorized").await;
+
+        let err = DiscordNotifier::new(url).notify(&alert).await.unwrap_err();
+
+        let debug = format!("{err:?}");
+        assert!(debug.contains("401") && !debug.contains("secret-token"));
     }
 }

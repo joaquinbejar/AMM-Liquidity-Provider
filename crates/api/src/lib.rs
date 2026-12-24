@@ -31,6 +31,8 @@ pub mod server;
 pub mod services;
 /// Application state.
 pub mod state;
+/// Position tracking setup.
+pub mod tracking;
 /// WebSocket handlers.
 pub mod websocket;
 
@@ -40,3 +42,4 @@ pub use openapi::ApiDoc;
 pub use server::{ApiServer, ServerConfig};
 pub use services::{PositionService, StrategyService};
 pub use state::AppState;
+pub use tracking::TrackingConfig;

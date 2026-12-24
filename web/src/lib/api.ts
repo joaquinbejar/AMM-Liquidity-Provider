@@ -12,15 +12,23 @@ export interface Position {
   tick_upper: number
   liquidity: string
   in_range: boolean
-  value_usd: string
-  pnl: PnL
-  status: 'active' | 'closed' | 'pending'
+  // Missing until the backend has prices for both tokens
+  value_usd?: string
+  pnl?: PnL
+  status: 'active' | 'out_of_range' | 'closed' | 'pending'
   created_at: string | null
 }
 
+// Counts from `tracked_since`, not from when the position was opened
 export interface PnL {
+  tracked_since: string
+  valued_at: string
+  entry_value_usd: string
   unrealized_pnl_usd: string
   unrealized_pnl_pct: string
+  pending_fees_a: number
+  pending_fees_b: number
+  pending_fees_usd: string
   fees_earned_a: number
   fees_earned_b: number
   fees_earned_usd: string
@@ -81,10 +89,12 @@ export interface PortfolioAnalytics {
   total_pnl_usd: string
   total_pnl_pct: string
   total_fees_usd: string
-  total_il_usd: string
+  total_il_pct: string
   active_positions: number
-  best_performer: string | null
-  worst_performer: string | null
+  unvalued_positions: number
+  positions_in_range: number
+  best_position?: string
+  worst_position?: string
 }
 
 export interface SimulationRequest {

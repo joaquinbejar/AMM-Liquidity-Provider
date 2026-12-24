@@ -10,8 +10,9 @@
 
 // Alerts
 pub use crate::alerts::{
-    Alert, AlertData, AlertLevel, AlertRule, AlertType, ConsoleNotifier, FileNotifier,
-    MultiNotifier, Notifier, RuleCondition, RuleContext, RulesEngine, WebhookNotifier,
+    Alert, AlertData, AlertLevel, AlertRule, AlertType, ConsoleNotifier, DiscordNotifier,
+    FileNotifier, MultiNotifier, Notifier, RuleCondition, RuleContext, RulesEngine,
+    TelegramNotifier, WebhookNotifier,
 };
 
 // Emergency
@@ -32,8 +33,8 @@ pub use crate::lifecycle::{
 
 // Monitor
 pub use crate::monitor::{
-    MonitorConfig, MonitoredPosition, PnLResult, PnLTracker, PortfolioMetrics, PositionEntry,
-    PositionMonitor, PositionPnL, ReconcileResult, StateSynchronizer, SyncState,
+    MonitorConfig, MonitorEvent, MonitoredPosition, PnLTracker, PortfolioMetrics, PositionMonitor,
+    PositionPnL, PriceSource, ReconcileResult, StateSynchronizer, SyncState,
 };
 
 // Scheduler

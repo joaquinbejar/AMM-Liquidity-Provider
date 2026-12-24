@@ -1,6 +1,6 @@
 //! Jupiter Price API provider for market data.
 //!
-//! This module provides integration with Jupiter's Price API v2
+//! This module provides integration with Jupiter's Price API v3
 //! for fetching token prices on Solana.
 
 use crate::MarketDataProvider;
@@ -15,56 +15,33 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::time::Duration;
 
-/// Base URL for Jupiter Price API v2.
-const JUPITER_PRICE_API_V2: &str = "https://api.jup.ag/price/v2";
+/// Base URL for Jupiter Price API v3.
+const JUPITER_PRICE_API_V3: &str = "https://lite-api.jup.ag/price/v3";
 
-/// Response from Jupiter Price API.
-#[derive(Deserialize, Debug)]
-#[allow(dead_code)]
-struct JupiterPriceResponse {
-    /// Price data keyed by token mint address.
-    data: HashMap<String, JupiterPriceData>,
-    /// Timestamp of the response in milliseconds.
-    #[serde(rename = "timeTaken")]
-    time_taken: Option<f64>,
-}
+/// Base URL for Jupiter Price API v3 with an API key.
+const JUPITER_PRICE_API_V3_PRO: &str = "https://api.jup.ag/price/v3";
+
+/// Tokens allowed per request.
+const MAX_IDS: usize = 50;
 
 /// Price data for a single token.
 #[derive(Deserialize, Debug)]
-#[allow(dead_code)]
+#[serde(rename_all = "camelCase")]
 struct JupiterPriceData {
-    /// Token mint address.
-    id: String,
     /// Price in USD.
-    price: String,
-    /// Extra price info (optional).
-    #[serde(rename = "extraInfo")]
-    extra_info: Option<JupiterExtraInfo>,
+    usd_price: f64,
 }
 
-/// Extra price information.
-#[derive(Deserialize, Debug)]
-#[allow(dead_code)]
-struct JupiterExtraInfo {
-    /// Last swap price info.
-    #[serde(rename = "lastSwappedPrice")]
-    last_swapped_price: Option<JupiterSwapPrice>,
-    /// Confidence level.
-    #[serde(rename = "confidenceLevel")]
-    confidence_level: Option<String>,
-}
-
-/// Last swap price information.
-#[derive(Deserialize, Debug)]
-#[allow(dead_code)]
-struct JupiterSwapPrice {
-    /// Last Jupiter swap price.
-    #[serde(rename = "lastJupiterSellPrice")]
-    last_jupiter_sell_price: Option<String>,
-    /// Last Jupiter buy price.
-    #[serde(rename = "lastJupiterBuyPrice")]
-    last_jupiter_buy_price: Option<String>,
+/// Reads the response: token mint to price. Tokens without a price are missing or null.
+fn parse_prices(body: &str) -> Result<HashMap<String, Decimal>> {
+    let data: HashMap<String, Option<JupiterPriceData>> = serde_json::from_str(body)?;
+    Ok(data
+        .into_iter()
+        .filter_map(|(mint, price)| Some((mint, Decimal::from_f64(price?.usd_price)?)))
+        .filter(|(_, price)| *price > Decimal::ZERO)
+        .collect())
 }
 
 /// Provider for Jupiter Price API.
@@ -84,7 +61,7 @@ impl JupiterProvider {
         Self {
             client: Client::new(),
             api_key: None,
-            base_url: JUPITER_PRICE_API_V2.to_string(),
+            base_url: JUPITER_PRICE_API_V3.to_string(),
         }
     }
 
@@ -94,7 +71,7 @@ impl JupiterProvider {
         Self {
             client: Client::new(),
             api_key: Some(api_key),
-            base_url: JUPITER_PRICE_API_V2.to_string(),
+            base_url: JUPITER_PRICE_API_V3_PRO.to_string(),
         }
     }
 
@@ -128,38 +105,20 @@ impl JupiterProvider {
     /// # Returns
     /// HashMap of mint address to price in USD
     pub async fn get_prices(&self, mint_addresses: &[String]) -> Result<HashMap<String, Decimal>> {
-        if mint_addresses.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        let ids = mint_addresses.join(",");
-        let url = format!("{}?ids={}", self.base_url, ids);
-
-        let mut request = self.client.get(&url);
-
-        if let Some(ref api_key) = self.api_key {
-            request = request.header("x-api-key", api_key);
-        }
-
-        let response = request.send().await?;
-
-        if !response.status().is_success() {
-            return Err(anyhow!(
-                "Jupiter API error: {} - {}",
-                response.status(),
-                response.text().await.unwrap_or_default()
-            ));
-        }
-
-        let data: JupiterPriceResponse = response.json().await?;
-
         let mut prices = HashMap::new();
-        for (mint, price_data) in data.data {
-            if let Ok(price) = price_data.price.parse::<f64>()
-                && let Some(decimal_price) = Decimal::from_f64(price)
-            {
-                prices.insert(mint, decimal_price);
+
+        for chunk in mint_addresses.chunks(MAX_IDS) {
+            let mut request = self
+                .client
+                .get(format!("{}?ids={}", self.base_url, chunk.join(",")))
+                .timeout(Duration::from_secs(10));
+
+            if let Some(ref api_key) = self.api_key {
+                request = request.header("x-api-key", api_key);
             }
+
+            let body = request.send().await?.error_for_status()?.text().await?;
+            prices.extend(parse_prices(&body)?);
         }
 
         Ok(prices)
@@ -326,10 +285,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_v3_prices() {
+        let body = r#"{
+            "So11111111111111111111111111111111111111112":
+                {"liquidity": 689718681.9, "usdPrice": 59.62, "blockId": 485316793, "decimals": 9},
+            "unknown": null
+        }"#;
+
+        let prices = parse_prices(body).unwrap();
+
+        assert_eq!(prices.len(), 1);
+        assert_eq!(prices[known_mints::SOL].to_string(), "59.62");
+        assert!(parse_prices("<html>").is_err());
+    }
+
+    #[test]
     fn test_jupiter_provider_creation() {
         let provider = JupiterProvider::new();
         assert!(provider.api_key.is_none());
-        assert_eq!(provider.base_url, JUPITER_PRICE_API_V2);
+        assert_eq!(provider.base_url, JUPITER_PRICE_API_V3);
     }
 
     #[test]

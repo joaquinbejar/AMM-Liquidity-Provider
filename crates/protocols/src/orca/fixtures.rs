@@ -33,3 +33,13 @@ pub fn tick_array_lower() -> Account {
 pub fn tick_array_upper() -> Account {
     whirlpool_account(include_bytes!("fixtures/tick_array_upper.bin"))
 }
+
+/// A minimal mint account.
+pub fn mint(decimals: u8) -> Account {
+    let mut data = vec![0; 82];
+    data[44] = decimals;
+    Account {
+        data,
+        ..Account::default()
+    }
+}
