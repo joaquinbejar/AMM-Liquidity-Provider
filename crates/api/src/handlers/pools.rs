@@ -1,13 +1,17 @@
 //! Pool handlers.
 
 use crate::error::{ApiError, ApiResult, ErrorResponse};
-use crate::models::{ListPoolsResponse, PoolResponse, PoolStateResponse, TokenResponse};
+use crate::models::{
+    ListPoolsResponse, PoolHistoryResponse, PoolHour, PoolResponse, PoolStateResponse,
+    TokenResponse,
+};
 use crate::state::AppState;
 use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use clmm_lp_data::prelude::{OrcaPool, OrcaToken};
+use chrono::{DateTime, Utc};
+use clmm_lp_data::prelude::{HOUR, OrcaPool, OrcaToken};
 use clmm_lp_protocols::prelude::{WhirlpoolReader, WhirlpoolState};
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -193,6 +197,69 @@ pub async fn get_pool_state(
         liquidity: pool.liquidity.to_string(),
         fee_growth_global_a: pool.fee_growth_global_a.to_string(),
         fee_growth_global_b: pool.fee_growth_global_b.to_string(),
-        timestamp: chrono::Utc::now(),
+        timestamp: Utc::now(),
+    }))
+}
+
+/// Query of the pool history.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct PoolHistoryQuery {
+    /// Days of history, up to 90. Default: 7.
+    #[param(minimum = 1, maximum = 90)]
+    days: Option<u64>,
+}
+
+/// Get the hourly price and volume of a pool.
+#[utoipa::path(
+    get,
+    path = "/pools/{address}/history",
+    tag = "Pools",
+    params(
+        ("address" = String, Path, description = "Pool address"),
+        PoolHistoryQuery
+    ),
+    responses(
+        (status = 200, description = "History of the pool", body = PoolHistoryResponse),
+        (status = 404, description = "Pool not found", body = ErrorResponse),
+        (status = 503, description = "Market data not available", body = ErrorResponse)
+    )
+)]
+pub async fn get_pool_history(
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+    Query(query): Query<PoolHistoryQuery>,
+) -> ApiResult<Json<PoolHistoryResponse>> {
+    let days = query.days.unwrap_or(7);
+    if !(1..=90).contains(&days) {
+        return Err(ApiError::Validation("days must be between 1 and 90".into()));
+    }
+    let (pool, _, _) = read_pool(&state, &address).await?;
+    let now = u64::try_from(Utc::now().timestamp()).unwrap_or_default();
+    let history = state
+        .history
+        .get_pool_history(
+            &address,
+            &pool.token_mint_a.to_string(),
+            now.saturating_sub(days * 24 * HOUR),
+            now,
+        )
+        .await
+        .map_err(ApiError::from_chain)?;
+
+    Ok(Json(PoolHistoryResponse {
+        symbol_a: history.symbol_a,
+        symbol_b: history.symbol_b,
+        hours: history
+            .candles
+            .into_iter()
+            .filter_map(|candle| {
+                Some(PoolHour {
+                    time: DateTime::from_timestamp(i64::try_from(candle.timestamp).ok()?, 0)?,
+                    price: candle.close,
+                    volume: candle.volume_b,
+                })
+            })
+            .collect(),
     }))
 }

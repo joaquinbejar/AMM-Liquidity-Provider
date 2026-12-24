@@ -9,9 +9,9 @@ import {
   Menu,
   X
 } from 'lucide-react'
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import { Button } from '@/components/ui/button'
-import { connectWebSockets, disconnectWebSockets } from '@/lib/websocket'
+import { useLiveUpdates } from '@/hooks/use-live-updates'
 
 const navigation = [
   { name: 'Dashboard', href: '/dashboard', icon: LayoutDashboard },
@@ -25,10 +25,7 @@ export default function Layout() {
   const location = useLocation()
   const [sidebarOpen, setSidebarOpen] = useState(false)
 
-  useEffect(() => {
-    connectWebSockets()
-    return () => disconnectWebSockets()
-  }, [])
+  const connected = useLiveUpdates()
 
   return (
     <div className="flex h-screen">
@@ -55,6 +52,7 @@ export default function Layout() {
             variant="ghost"
             size="icon"
             className="lg:hidden"
+            aria-label="Close menu"
             onClick={() => setSidebarOpen(false)}
           >
             <X className="h-5 w-5" />
@@ -86,8 +84,8 @@ export default function Layout() {
 
         <div className="absolute bottom-0 left-0 right-0 p-4 border-t">
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            <div className="h-2 w-2 rounded-full bg-green-500" />
-            <span>Connected</span>
+            <div className={`h-2 w-2 rounded-full ${connected ? 'bg-green-500' : 'bg-yellow-500'}`} />
+            <span>{connected ? 'Live updates' : 'No live updates'}</span>
           </div>
         </div>
       </aside>
@@ -100,13 +98,14 @@ export default function Layout() {
             variant="ghost"
             size="icon"
             className="lg:hidden"
+            aria-label="Open menu"
             onClick={() => setSidebarOpen(true)}
           >
             <Menu className="h-5 w-5" />
           </Button>
           <div className="flex-1" />
           <div className="text-sm text-muted-foreground">
-            v0.3.0
+            v{__APP_VERSION__}
           </div>
         </header>
 

@@ -20,12 +20,15 @@ export function formatPercent(value: number | string): string {
   return `${num >= 0 ? '+' : ''}${num.toFixed(2)}%`
 }
 
-export function formatNumber(value: number | string, decimals = 2): string {
-  const num = typeof value === 'string' ? parseFloat(value) : value
-  return new Intl.NumberFormat('en-US', {
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
-  }).format(num)
+/** A price, that can be of any magnitude. */
+export function formatPrice(value: number | string): string {
+  return new Intl.NumberFormat('en-US', { maximumSignificantDigits: 6 }).format(Number(value))
+}
+
+export function formatCompact(value: number | string): string {
+  return new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(
+    Number(value),
+  )
 }
 
 export function shortenAddress(address: string, chars = 4): string {
@@ -41,4 +44,12 @@ export function formatDate(date: string | Date): string {
     hour: '2-digit',
     minute: '2-digit',
   })
+}
+
+/** Pair of a pool. Some tokens have no known symbol. */
+export function pairName(pool: {
+  token_a: { symbol?: string | null; mint: string }
+  token_b: { symbol?: string | null; mint: string }
+}): string {
+  return [pool.token_a, pool.token_b].map((t) => t.symbol ?? shortenAddress(t.mint)).join('/')
 }

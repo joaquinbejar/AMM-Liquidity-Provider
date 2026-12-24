@@ -66,6 +66,7 @@ use utoipa::OpenApi;
         handlers::list_pools,
         handlers::get_pool,
         handlers::get_pool_state,
+        handlers::get_pool_history,
         // Analytics endpoints
         handlers::get_portfolio_analytics,
         handlers::run_simulation,

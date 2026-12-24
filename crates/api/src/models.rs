@@ -400,6 +400,31 @@ pub struct PoolResponse {
     pub fee_apr_pct: Option<Decimal>,
 }
 
+/// Price and volume of an hour.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PoolHour {
+    /// Start of the hour.
+    #[schema(value_type = String)]
+    pub time: chrono::DateTime<chrono::Utc>,
+    /// Last price of token A in token B.
+    #[schema(value_type = String)]
+    pub price: Decimal,
+    /// Volume in token B.
+    #[schema(value_type = String)]
+    pub volume: Decimal,
+}
+
+/// Hourly history of a pool.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PoolHistoryResponse {
+    /// Symbol of token A.
+    pub symbol_a: String,
+    /// Symbol of token B.
+    pub symbol_b: String,
+    /// Hours, oldest first.
+    pub hours: Vec<PoolHour>,
+}
+
 /// List pools response.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ListPoolsResponse {

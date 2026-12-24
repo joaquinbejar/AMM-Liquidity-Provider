@@ -44,6 +44,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/pools", get(handlers::list_pools))
         .route("/pools/{address}", get(handlers::get_pool))
         .route("/pools/{address}/state", get(handlers::get_pool_state))
+        .route("/pools/{address}/history", get(handlers::get_pool_history))
         .route(
             "/analytics/portfolio",
             get(handlers::get_portfolio_analytics),

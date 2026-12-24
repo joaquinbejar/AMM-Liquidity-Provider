@@ -10,7 +10,8 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "lint": "eslint . --report-unused-disable-directives --max-warnings 0",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "api-types": "cargo run -q -p clmm-lp-api -- openapi | npx -y openapi-typescript@7.13.0 -o src/lib/schema.ts"
   },
   "dependencies": {
     "@radix-ui/react-slot": "^1.5.4",

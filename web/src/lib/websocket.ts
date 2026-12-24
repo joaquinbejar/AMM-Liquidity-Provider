@@ -1,116 +1,118 @@
 // WebSocket client for real-time updates
 
 import { getApiKey } from './auth'
+import type { Position } from './api'
 
-export interface PositionUpdate {
-  type: 'position_update'
+export type PositionUpdate = {
   position_address: string
   timestamp: string
-  data: {
-    value_usd: string
-    pnl_percent: string
-    il_percent: string
-    in_range: boolean
-  }
-}
+} & (
+  | { update_type: 'position_update'; data: Position }
+  | { update_type: 'position_removed'; data: null }
+  // Actions simulated by a dry run: nothing changed on-chain
+  | { update_type: `${string}_simulated`; data: unknown }
+)
 
 export interface AlertUpdate {
-  type: 'alert'
   level: 'info' | 'warning' | 'critical'
-  title: string
   message: string
   timestamp: string
+  position_address: string | null
 }
 
-export type WebSocketMessage = PositionUpdate | AlertUpdate
+const MAX_DELAY_MS = 30_000
 
-type MessageHandler = (message: WebSocketMessage) => void
-
-class WebSocketClient {
+class WebSocketClient<T> {
+  private readonly endpoint: string
   private ws: WebSocket | null = null
-  private handlers: Set<MessageHandler> = new Set()
-  private reconnectAttempts = 0
-  private maxReconnectAttempts = 5
-  private reconnectDelay = 1000
-  private reconnectTimer?: ReturnType<typeof setTimeout>
+  private handlers = new Set<(message: T) => void>()
+  private listeners = new Set<() => void>()
+  private attempts = 0
+  private timer?: ReturnType<typeof setTimeout>
 
-  connect(endpoint: string) {
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      return
-    }
+  constructor(endpoint: string) {
+    this.endpoint = endpoint
+  }
 
-    const wsUrl = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}${endpoint}`
-    
+  connect() {
+    this.disconnect()
+
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     // Browsers cannot set headers here, so the key travels as a subprotocol
     const apiKey = getApiKey()
     const protocols = apiKey ? ['clmm.v1', `clmm.auth.${apiKey}`] : ['clmm.v1']
-    const ws = new WebSocket(wsUrl, protocols)
+    const ws = new WebSocket(`${protocol}//${window.location.host}${this.endpoint}`, protocols)
     this.ws = ws
 
-    this.ws.onopen = () => {
-      console.log('WebSocket connected')
-      this.reconnectAttempts = 0
+    ws.onopen = () => {
+      this.attempts = 0
+      this.notify()
     }
-
-    this.ws.onmessage = (event) => {
+    ws.onmessage = (event) => {
+      let message: T
       try {
-        const message = JSON.parse(event.data) as WebSocketMessage
-        this.handlers.forEach(handler => handler(message))
+        message = JSON.parse(event.data)
       } catch (error) {
         console.error('Failed to parse WebSocket message:', error)
+        return
       }
+      this.handlers.forEach((handler) => handler(message))
     }
-
-    this.ws.onclose = () => {
-      console.log('WebSocket disconnected')
+    ws.onclose = () => {
       // Do not reconnect a socket that was closed or replaced on purpose
-      if (this.ws === ws) {
-        this.attemptReconnect(endpoint)
-      }
-    }
-
-    this.ws.onerror = (error) => {
-      console.error('WebSocket error:', error)
+      if (this.ws !== ws) return
+      this.notify()
+      const delay = Math.min(1000 * 2 ** this.attempts, MAX_DELAY_MS)
+      this.attempts++
+      this.timer = setTimeout(() => this.open(), delay)
     }
   }
 
-  private attemptReconnect(endpoint: string) {
-    if (this.reconnectAttempts < this.maxReconnectAttempts) {
-      this.reconnectAttempts++
-      const delay = this.reconnectDelay * Math.pow(2, this.reconnectAttempts - 1)
-      console.log(`Reconnecting in ${delay}ms (attempt ${this.reconnectAttempts})`)
-      this.reconnectTimer = setTimeout(() => this.connect(endpoint), delay)
-    }
+  /** Connects again, keeping the count of attempts. */
+  private open() {
+    const attempts = this.attempts
+    this.connect()
+    this.attempts = attempts
   }
 
   disconnect() {
-    if (this.ws) {
-      const ws = this.ws
-      this.ws = null
-      ws.close()
-    }
-    clearTimeout(this.reconnectTimer)
-    this.reconnectAttempts = 0
+    clearTimeout(this.timer)
+    this.attempts = 0
+    const ws = this.ws
+    this.ws = null
+    ws?.close()
+    this.notify()
   }
 
-  subscribe(handler: MessageHandler) {
+  isOpen = () => this.ws?.readyState === WebSocket.OPEN
+
+  /** Calls the handler with every message. Returns how to stop. */
+  subscribe(handler: (message: T) => void) {
     this.handlers.add(handler)
-    return () => this.handlers.delete(handler)
+    return () => {
+      this.handlers.delete(handler)
+    }
   }
 
-  send(message: unknown) {
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(message))
+  /** Calls the listener when the connection opens or closes. */
+  onStatus = (listener: () => void) => {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
     }
+  }
+
+  private notify() {
+    this.listeners.forEach((listener) => listener())
   }
 }
 
-export const positionsWs = new WebSocketClient()
-export const alertsWs = new WebSocketClient()
+export const positionsWs = new WebSocketClient<PositionUpdate>('/api/v1/ws/positions')
+export const alertsWs = new WebSocketClient<AlertUpdate>('/api/v1/ws/alerts')
 
 export function connectWebSockets() {
-  positionsWs.connect('/api/v1/ws/positions')
-  alertsWs.connect('/api/v1/ws/alerts')
+  positionsWs.connect()
+  alertsWs.connect()
 }
 
 export function disconnectWebSockets() {

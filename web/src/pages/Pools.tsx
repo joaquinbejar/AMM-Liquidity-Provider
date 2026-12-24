@@ -3,11 +3,12 @@ import { Link } from 'react-router'
 import { RefreshCw } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
+import { QueryMessage } from '@/components/QueryMessage'
 import { getPools } from '@/lib/api'
-import { formatUSD, formatPercent, shortenAddress } from '@/lib/utils'
+import { formatUSD, formatPercent, pairName, shortenAddress } from '@/lib/utils'
 
 export default function Pools() {
-  const { data, isLoading, refetch } = useQuery({
+  const { data, error, refetch } = useQuery({
     queryKey: ['pools'],
     queryFn: getPools,
   })
@@ -26,11 +27,11 @@ export default function Pools() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Available Pools</CardTitle>
+          <CardTitle>Most traded Orca pools</CardTitle>
         </CardHeader>
         <CardContent>
-          {isLoading ? (
-            <div className="text-center py-8 text-muted-foreground">Loading...</div>
+          {!data ? (
+            <QueryMessage error={error} />
           ) : pools.length === 0 ? (
             <div className="text-center py-8 text-muted-foreground">
               No pools found.
@@ -42,10 +43,9 @@ export default function Pools() {
                   <tr className="border-b text-left text-sm text-muted-foreground">
                     <th className="pb-3 font-medium">Pool</th>
                     <th className="pb-3 font-medium">Pair</th>
-                    <th className="pb-3 font-medium">Protocol</th>
                     <th className="pb-3 font-medium text-right">TVL</th>
                     <th className="pb-3 font-medium text-right">24h Volume</th>
-                    <th className="pb-3 font-medium text-right">Fee APY</th>
+                    <th className="pb-3 font-medium text-right">Fee APR (24h)</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -61,17 +61,16 @@ export default function Pools() {
                       </td>
                       <td className="py-4">
                         <span className="font-medium">
-                          {pool.token_a.symbol}/{pool.token_b.symbol}
+                          {pairName(pool)}
                         </span>
                         <span className="ml-2 text-xs text-muted-foreground">
-                          {pool.fee_tier / 100}%
+                          {Number(pool.fee_rate_bps) / 100}%
                         </span>
                       </td>
-                      <td className="py-4 capitalize">{pool.protocol}</td>
-                      <td className="py-4 text-right">{formatUSD(pool.tvl_usd)}</td>
-                      <td className="py-4 text-right">{formatUSD(pool.volume_24h_usd)}</td>
+                      <td className="py-4 text-right">{pool.tvl_usd ? formatUSD(pool.tvl_usd) : 'N/A'}</td>
+                      <td className="py-4 text-right">{pool.volume_24h_usd ? formatUSD(pool.volume_24h_usd) : 'N/A'}</td>
                       <td className="py-4 text-right text-green-500">
-                        {formatPercent(pool.fee_apy)}
+                        {pool.fee_apr_pct ? formatPercent(pool.fee_apr_pct) : 'N/A'}
                       </td>
                     </tr>
                   ))}
