@@ -6,6 +6,7 @@ import {
   Droplets, 
   Settings,
   Activity,
+  ArrowLeftRight,
   Menu,
   X
 } from 'lucide-react'
@@ -16,6 +17,7 @@ import { useLiveUpdates } from '@/hooks/use-live-updates'
 const navigation = [
   { name: 'Dashboard', href: '/dashboard', icon: LayoutDashboard },
   { name: 'Positions', href: '/positions', icon: Wallet },
+  { name: 'Operations', href: '/operations', icon: ArrowLeftRight },
   { name: 'Strategies', href: '/strategies', icon: Target },
   { name: 'Pools', href: '/pools', icon: Droplets },
   { name: 'Settings', href: '/settings', icon: Settings },

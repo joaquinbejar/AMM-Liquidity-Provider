@@ -107,6 +107,27 @@ groups:
           summary: "Nobody executes the strategies"
           description: "No API replica holds the leader lock: check the database"
 
+      # The counter of a kind appears with its first operation, so increase() would miss it
+      - alert: OperationFailed
+        expr: |
+          sum by (kind) (clmm_operations_total{status="failed"})
+          > (sum by (kind) (clmm_operations_total{status="failed"} offset 10m) or sum by (kind) (clmm_operations_total{status="failed"}) * 0)
+        labels:
+          severity: critical
+        annotations:
+          summary: "An operation failed"
+          description: "The last {{ $labels.kind }} did not finish: check the operations page, the funds may be out of the pool"
+
+      - alert: OperationStuck
+        expr: |
+          max(clmm_operations_running) > 0
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "An operation does not finish"
+          description: "There has been an operation running for more than 15 minutes"
+
       - alert: CircuitBreakerOpen
         expr: |
           max(clmm_circuit_breaker_open) == 1

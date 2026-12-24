@@ -28,12 +28,12 @@
 
 A strategy analysis and optimization engine for liquidity providers on Solana Concentrated Liquidity Market Makers (CLMMs), targeting **Orca Whirlpools**.
 
-> **⚠️ Experimental.** On-chain execution is not implemented: nothing in this project opens, closes or rebalances real positions yet. Outside dry run mode those operations return an explicit error. Do not rely on its numbers to manage real funds.
+> **⚠️ Experimental.** With `DRY_RUN=false` the API signs real transactions. That has only been tested with a local validator and a copy of a real pool: try it first in devnet, or with a small wallet and small limits. By default everything is a dry run.
 
 Built for market makers and sophisticated LPs who need to:
 - Analyze pools and calculate impermanent loss (IL) in real-time
 - Simulate positions over historical data with multiple rebalancing strategies
-- Evaluate rebalancing decisions in dry run mode
+- Open, change, rebalance and close positions, by hand or with automated strategies
 - Monitor positions with real-time alerts and notifications
 - Access everything via CLI, REST API, or Web Dashboard
 
@@ -159,14 +159,14 @@ The project is being built in incremental phases. **Current version: 0.3.0**
 | 4 | Optimization Engine | ✅ Complete |  |
 | 5 | CLI & Reporting | ✅ Complete |  |
 | 6 | Database & Persistence | ✅ Complete | Strategies and PnL start, in PostgreSQL |
-| 7 | Blockchain Integration | 🚧 Partial | Reads work, writes are pending |
+| 7 | Blockchain Integration | ✅ Complete | Without positions in bundles, nor tokens with transfer hooks |
 | 8 | Live Monitoring | ✅ Complete | Without a database, the PnL start is lost on restart |
-| 9 | Transaction Execution | ❌ Not implemented | Returns an explicit error |
-| 10 | Strategy Automation | 🚧 Partial | Decisions only, dry run |
-| 11 | REST API | 🚧 Partial | Everything except changing positions |
-| 12 | Web Dashboard | 🚧 Partial | Everything except changing positions |
+| 9 | Transaction Execution | 🚧 Beta | Tested with a local validator, not with real funds |
+| 10 | Strategy Automation | 🚧 Beta | The same as 9 |
+| 11 | REST API | ✅ Complete |  |
+| 12 | Web Dashboard | ✅ Complete |  |
 | 13 | Production Hardening | 🚧 Partial | In progress |
-| 14 | Advanced Features | � Planned |  |
+| 14 | Advanced Features | 📋 Planned |  |
 
 
 ---
@@ -200,9 +200,15 @@ The project is being built in incremental phases. **Current version: 0.3.0**
 
 ### Live Monitoring
 
-- **Wallet Tracking**: Read only. Set `TRACKED_WALLETS` and the API follows every Whirlpool position of those wallets (not the ones inside bundles)
+- **Wallet Tracking**: Set `TRACKED_WALLETS` and the API follows every Whirlpool position of those wallets (not the ones inside bundles)
 - **PnL Calculation**: Value, fees and IL in USD, with the real token amounts. PnL counts since tracking started, or since the last liquidity change, because the chain does not store the entry price
 - **Alerts**: Range exit and entry, IL and pending fees, by Telegram, Discord or webhook
+
+### Execution
+
+- **Operations**: Open, increase, decrease, collect, rebalance and close. Each one is saved in PostgreSQL before every transaction, so a restart continues it instead of repeating it
+- **Limits**: Value of each operation, slippage and priority fee, set in the server
+- **Simulation**: Every transaction is simulated before it is signed. In dry run, that is all
 
 ### REST API
 
@@ -214,7 +220,8 @@ The project is being built in incremental phases. **Current version: 0.3.0**
 ### Web Dashboard
 
 - **Portfolio Overview**: Total value, PnL, fees, impermanent loss
-- **Position Management**: View, rebalance, collect fees, close positions
+- **Position Management**: Open, add and remove liquidity, rebalance, collect fees, close
+- **Operations**: What was done, with its transactions and errors
 - **Strategy Control**: Create, configure, start/stop automated strategies
 - **Pool Explorer**: Browse pools with TVL, volume, and APY metrics
 - **Real-time Updates**: WebSocket integration for live data
@@ -367,15 +374,16 @@ CLMM-Liquidity-Provider/
 │   ├── execution/          # Live execution engine
 │   │   ├── alerts/         # Alert rules and notifiers
 │   │   ├── monitor/        # Position monitor, PnL tracker
+│   │   ├── operations/     # Changes of positions, that survive a restart
 │   │   ├── strategy/       # Decision engine, executor
-│   │   ├── transaction/    # Builder, manager
+│   │   ├── transaction/    # Simulates, signs and confirms
 │   │   └── wallet/         # Wallet management
 │   ├── optimization/       # Strategy optimization
 │   │   ├── range_optimizer.rs     # Best range
 │   │   ├── parameter_optimizer.rs # Best rebalancing strategy
 │   │   └── objective.rs           # Objective functions
 │   ├── protocols/          # Blockchain adapters
-│   │   ├── orca/           # Whirlpool reader, executor
+│   │   ├── orca/           # Whirlpool reader and instructions
 │   │   ├── rpc/            # RPC provider with failover
 │   │   └── events/         # Event fetcher and parser
 │   └── simulation/         # Backtesting engine
@@ -447,7 +455,12 @@ API_PORT=8080
 # Required: the server does not start without API_KEYS or JWT_SECRET
 # Generate keys with: openssl rand -hex 32
 API_KEYS=<key>:execute
+
+# With DRY_RUN=false, the API signs transactions with this wallet
 DRY_RUN=true
+WALLET_PATH=
+MAX_OPERATION_USD=100
+MAX_SLIPPAGE_BPS=100
 
 # Wallet tracking (addresses only, never private keys)
 TRACKED_WALLETS=
@@ -479,7 +492,7 @@ Create a strategy in the dashboard, or with `POST /api/v1/strategies`:
 - **Types**: `static_range`, `periodic`, `threshold` and `il_limit`, the same ones of the simulations
 - **`range_width_pct`**: total width of the new ranges. 10 is 5% to each side of the price
 - **`max_il_pct`**: closes the position with more impermanent loss than this
-- **`auto_execute`**: without it, decisions are only logged
+- **`auto_execute`**: without it, decisions are only logged. With it, and without any dry run, they are signed and sent
 
 A strategy manages every tracked position of its pool, and only one can run in each pool.
 
@@ -492,9 +505,10 @@ A strategy manages every tracked position of its pool, and only one can run in e
 - **CORS**: Closed by default. List allowed origins in `API_CORS_ORIGINS`
 - **Wallet Files**: Rejected if other users can read them (use `chmod 600`)
 - **API Keys**: Never commit API keys or secrets to version control
-- **Wallet Security**: Use hardware wallets or secure key management for production
+- **Wallet Security**: The server needs the key to sign, so use a wallet with only the funds to manage
 - **Rate Limiting**: Built-in rate limiting for RPC and API calls
-- **Circuit Breaker**: Automatic strategy pause on excessive losses
+- **Limits**: `MAX_OPERATION_USD`, `MAX_SLIPPAGE_BPS` and `MAX_PRIORITY_FEE_LAMPORTS` apply to every operation, also to the ones of the strategies
+- **Circuit Breaker**: Pauses the strategies after several failures
 
 ---
 
@@ -519,6 +533,20 @@ A strategy manages every tracked position of its pool, and only one can run in e
 | DELETE | `/api/v1/positions/:address` | Close position |
 | POST | `/api/v1/positions/:address/rebalance` | Rebalance position |
 | POST | `/api/v1/positions/:address/collect` | Collect fees |
+| POST | `/api/v1/positions/:address/increase` | Add liquidity |
+| POST | `/api/v1/positions/:address/decrease` | Remove part of the liquidity |
+| POST | `/api/v1/positions/close-all` | Stop every strategy and close every position |
+
+### Operations
+
+Changing a position answers 202 with the `id` of an operation, that continues in the
+background. Send your own `operation_id` when opening or increasing, to repeat a request
+safely after a timeout.
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/v1/operations` | Last operations |
+| GET | `/api/v1/operations/:id` | Status, transactions and error |
 
 ### Strategies
 
