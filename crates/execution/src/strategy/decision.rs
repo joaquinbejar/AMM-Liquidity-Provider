@@ -79,7 +79,8 @@ impl DecisionEngine {
         }
 
         // Check for fee collection
-        if self.config.auto_collect_fees && position.pnl.fees_usd > self.config.min_fees_to_collect
+        if self.config.auto_collect_fees
+            && position.pnl.pending_fees_usd > self.config.min_fees_to_collect
         {
             debug!("Fees exceed threshold, recommending collection");
             return Decision::CollectFees;

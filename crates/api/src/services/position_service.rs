@@ -185,7 +185,7 @@ impl PositionService {
             info!("Dry-run mode: would collect fees");
             return Ok(OperationResult::dry_run(format!(
                 "Would collect fees from position {}: {} token A, {} token B",
-                address, position.pnl.fees_earned_a, position.pnl.fees_earned_b
+                address, position.pnl.pending_fees_a, position.pnl.pending_fees_b
             )));
         }
 

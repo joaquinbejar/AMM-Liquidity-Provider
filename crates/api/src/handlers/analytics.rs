@@ -24,21 +24,28 @@ pub async fn get_portfolio_analytics(
     let mut total_pnl = Decimal::ZERO;
     let mut total_fees = Decimal::ZERO;
     let mut total_il = Decimal::ZERO;
+    let mut total_entry = Decimal::ZERO;
     let mut in_range_count = 0u32;
+    let mut valued_count = 0u32;
     let mut best_pnl = Decimal::MIN;
     let mut worst_pnl = Decimal::MAX;
     let mut best_position = None;
     let mut worst_position = None;
 
     for position in &positions {
-        total_value += position.pnl.current_value_usd;
-        total_pnl += position.pnl.net_pnl_usd;
-        total_fees += position.pnl.fees_usd;
-        total_il += position.pnl.il_pct;
-
         if position.in_range {
             in_range_count += 1;
         }
+        if position.pnl.valued_at.is_none() {
+            continue;
+        }
+
+        valued_count += 1;
+        total_entry += position.pnl.entry_value_usd;
+        total_value += position.pnl.current_value_usd;
+        total_pnl += position.pnl.net_pnl_usd;
+        total_fees += position.pnl.fees_usd;
+        total_il += position.pnl.il_pct * Decimal::ONE_HUNDRED;
 
         if position.pnl.net_pnl_pct > best_pnl {
             best_pnl = position.pnl.net_pnl_pct;
@@ -52,14 +59,14 @@ pub async fn get_portfolio_analytics(
     }
 
     let position_count = positions.len() as u32;
-    let avg_il = if position_count > 0 {
-        total_il / Decimal::from(position_count)
+    let avg_il = if valued_count > 0 {
+        total_il / Decimal::from(valued_count)
     } else {
         Decimal::ZERO
     };
 
-    let total_pnl_pct = if total_value > Decimal::ZERO {
-        (total_pnl / total_value) * Decimal::from(100)
+    let total_pnl_pct = if total_entry > Decimal::ZERO {
+        (total_pnl / total_entry) * Decimal::from(100)
     } else {
         Decimal::ZERO
     };
@@ -71,6 +78,7 @@ pub async fn get_portfolio_analytics(
         total_fees_usd: total_fees,
         total_il_pct: avg_il,
         active_positions: position_count,
+        unvalued_positions: position_count - valued_count,
         positions_in_range: in_range_count,
         best_position,
         worst_position,

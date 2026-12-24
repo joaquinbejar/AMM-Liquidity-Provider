@@ -920,6 +920,7 @@ name = "clmm-lp-api"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "chrono",
  "clmm-lp-data",
@@ -1052,6 +1053,7 @@ dependencies = [
  "orca_whirlpools_core",
  "rust_decimal",
  "rust_decimal_macros",
+ "serde_json",
  "solana-client",
  "solana-sdk",
  "thiserror 2.0.21",

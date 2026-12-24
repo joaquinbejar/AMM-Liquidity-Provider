@@ -1,14 +1,18 @@
 //! Position monitor for real-time tracking.
 
-use crate::alerts::{Alert, AlertRule};
+use super::{PnLTracker, PositionPnL};
+use crate::alerts::{Alert, MultiNotifier, Notifier, RuleContext, RulesEngine};
+use crate::emergency::CircuitBreaker;
+use anyhow::Context;
+use async_trait::async_trait;
 use clmm_lp_protocols::prelude::*;
 use rust_decimal::Decimal;
 use solana_sdk::pubkey::Pubkey;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::RwLock;
-use tokio::time::interval;
+use tokio::sync::{Mutex, RwLock};
+use tokio::time::{MissedTickBehavior, interval};
 use tracing::{debug, error, info, warn};
 
 /// Configuration for position monitoring.
@@ -18,12 +22,14 @@ pub struct MonitorConfig {
     pub poll_interval_secs: u64,
     /// Whether to enable alerts.
     pub alerts_enabled: bool,
-    /// IL threshold for warning alerts (as percentage).
-    pub il_warning_threshold: Decimal,
-    /// IL threshold for critical alerts (as percentage).
-    pub il_critical_threshold: Decimal,
+    /// IL threshold for warning alerts, as a fraction (0.05 is 5%).
+    pub il_warning_threshold: Option<Decimal>,
+    /// IL threshold for critical alerts, as a fraction.
+    pub il_critical_threshold: Option<Decimal>,
     /// Range exit alert enabled.
     pub range_exit_alert: bool,
+    /// Alert when the pending fees of a position exceed this value in USD.
+    pub pending_fees_alert_usd: Option<Decimal>,
 }
 
 impl Default for MonitorConfig {
@@ -31,11 +37,30 @@ impl Default for MonitorConfig {
         Self {
             poll_interval_secs: 30,
             alerts_enabled: true,
-            il_warning_threshold: Decimal::new(5, 2),   // 5%
-            il_critical_threshold: Decimal::new(10, 2), // 10%
+            il_warning_threshold: Some(Decimal::new(5, 2)), // 5%
+            il_critical_threshold: Some(Decimal::new(10, 2)), // 10%
             range_exit_alert: true,
+            pending_fees_alert_usd: None,
         }
     }
+}
+
+/// Source of token prices.
+#[async_trait]
+pub trait PriceSource: Send + Sync {
+    /// Gets the USD price of each mint. Mints without a price are missing.
+    async fn usd_prices(&self, mints: &[Pubkey]) -> anyhow::Result<HashMap<Pubkey, Decimal>>;
+}
+
+/// Something that happened to a monitored position.
+#[derive(Debug, Clone)]
+pub enum MonitorEvent {
+    /// The position was read again.
+    Updated(Box<MonitoredPosition>),
+    /// The position is no longer in the wallet.
+    Removed(Pubkey),
+    /// An alert was triggered.
+    Alert(Box<Alert>),
 }
 
 /// Monitored position state.
@@ -47,7 +72,7 @@ pub struct MonitoredPosition {
     pub pool: Pubkey,
     /// Current on-chain state.
     pub on_chain: OnChainPosition,
-    /// PnL tracker for this position.
+    /// USD value and PnL.
     pub pnl: PositionPnL,
     /// Whether position is currently in range.
     pub in_range: bool,
@@ -55,77 +80,92 @@ pub struct MonitoredPosition {
     pub last_updated: chrono::DateTime<chrono::Utc>,
 }
 
-/// PnL data for a position.
-#[derive(Debug, Clone, Default)]
-pub struct PositionPnL {
-    /// Entry value in USD.
-    pub entry_value_usd: Decimal,
-    /// Current value in USD.
-    pub current_value_usd: Decimal,
-    /// Fees earned in token A.
-    pub fees_earned_a: u64,
-    /// Fees earned in token B.
-    pub fees_earned_b: u64,
-    /// Fees in USD.
-    pub fees_usd: Decimal,
-    /// Impermanent loss percentage.
-    pub il_pct: Decimal,
-    /// Net PnL in USD.
-    pub net_pnl_usd: Decimal,
-    /// Net PnL percentage.
-    pub net_pnl_pct: Decimal,
-    /// Annualized return.
-    pub apy: Decimal,
-}
+type EventCallback = Box<dyn Fn(MonitorEvent) + Send + Sync>;
 
 /// Position monitor for tracking multiple positions.
 pub struct PositionMonitor {
-    /// RPC provider.
-    #[allow(dead_code)]
-    provider: Arc<RpcProvider>,
     /// Position reader.
     position_reader: PositionReader,
     /// Monitored positions.
-    positions: Arc<RwLock<HashMap<Pubkey, MonitoredPosition>>>,
+    positions: RwLock<HashMap<Pubkey, MonitoredPosition>>,
+    /// Wallets whose positions are discovered.
+    wallets: Vec<Pubkey>,
+    /// Price source. Without it, positions have no USD value.
+    prices: Option<Arc<dyn PriceSource>>,
+    /// PnL baselines.
+    pnl_tracker: Mutex<PnLTracker>,
+    /// Alert rules.
+    rules: Mutex<RulesEngine>,
+    /// Alert channels.
+    notifiers: MultiNotifier,
+    /// Event callback.
+    on_event: Option<EventCallback>,
     /// Configuration.
     config: MonitorConfig,
-    /// Alert rules.
-    alert_rules: Vec<AlertRule>,
-    /// Alert callback.
-    #[allow(dead_code)]
-    alert_callback: Option<Box<dyn Fn(Alert) + Send + Sync>>,
 }
 
 impl PositionMonitor {
     /// Creates a new position monitor.
     pub fn new(provider: Arc<RpcProvider>, config: MonitorConfig) -> Self {
-        let position_reader = PositionReader::new(provider.clone());
-
         Self {
-            provider,
-            position_reader,
-            positions: Arc::new(RwLock::new(HashMap::new())),
+            position_reader: PositionReader::new(provider),
+            positions: RwLock::new(HashMap::new()),
+            wallets: Vec::new(),
+            prices: None,
+            pnl_tracker: Mutex::new(PnLTracker::new()),
+            rules: Mutex::new(RulesEngine::from_config(&config)),
+            notifiers: MultiNotifier::new(),
+            on_event: None,
             config,
-            alert_rules: Vec::new(),
-            alert_callback: None,
         }
     }
 
+    /// Follows every position of these wallets.
+    #[must_use]
+    pub fn with_wallets(mut self, wallets: Vec<Pubkey>) -> Self {
+        self.wallets = wallets;
+        self
+    }
+
+    /// Sets the price source.
+    #[must_use]
+    pub fn with_prices(mut self, prices: Arc<dyn PriceSource>) -> Self {
+        self.prices = Some(prices);
+        self
+    }
+
+    /// Adds an alert channel.
+    #[must_use]
+    pub fn with_notifier<N: Notifier + 'static>(mut self, notifier: N) -> Self {
+        self.notifiers.add(notifier);
+        self
+    }
+
+    /// Sets the event callback.
+    #[must_use]
+    pub fn with_event_callback<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(MonitorEvent) + Send + Sync + 'static,
+    {
+        self.on_event = Some(Box::new(callback));
+        self
+    }
+
+    /// Returns the followed wallets.
+    #[must_use]
+    pub fn wallets(&self) -> &[Pubkey] {
+        &self.wallets
+    }
+
     /// Adds a position to monitor.
+    ///
+    /// # Errors
+    /// Returns an error if the position cannot be read or valued.
     pub async fn add_position(&self, position_address: &str) -> anyhow::Result<()> {
-        let position = self.position_reader.get_position(position_address).await?;
-
-        let monitored = MonitoredPosition {
-            address: position.address,
-            pool: position.pool,
-            on_chain: position.clone(),
-            pnl: PositionPnL::default(),
-            in_range: true,
-            last_updated: chrono::Utc::now(),
-        };
-
-        let mut positions = self.positions.write().await;
-        positions.insert(position.address, monitored);
+        let address: Pubkey = position_address
+            .parse()
+            .context("Invalid position address")?;
+        self.refresh(&[(address, None)]).await?;
 
         info!(position = position_address, "Added position to monitor");
 
@@ -143,13 +183,15 @@ impl PositionMonitor {
 
     /// Removes a position from monitoring.
     pub async fn remove_position(&self, position_address: &Pubkey) {
-        let mut positions = self.positions.write().await;
-        positions.remove(position_address);
+        self.positions.write().await.remove(position_address);
+        self.pnl_tracker.lock().await.remove(position_address);
+        self.rules.lock().await.forget(position_address);
 
         info!(
             position = %position_address,
             "Removed position from monitor"
         );
+        self.emit(MonitorEvent::Removed(*position_address));
     }
 
     /// Gets all monitored positions.
@@ -164,100 +206,204 @@ impl PositionMonitor {
         positions.get(address).cloned()
     }
 
-    /// Updates all monitored positions.
+    /// Discovers the positions of the wallets and updates all of them.
+    ///
+    /// # Errors
+    /// Returns an error if any wallet or position failed. The rest are updated.
     pub async fn update_all(&self) -> anyhow::Result<()> {
-        let position_addresses: Vec<Pubkey> = {
-            let positions = self.positions.read().await;
-            positions.keys().copied().collect()
+        let mut errors = Vec::new();
+
+        // Positions added by hand, or found before
+        let mut targets: HashMap<Pubkey, Option<Pubkey>> = self
+            .positions
+            .read()
+            .await
+            .values()
+            .map(|p| (p.address, p.on_chain.owner))
+            .collect();
+
+        for wallet in &self.wallets {
+            match self.position_reader.get_positions_by_owner(wallet).await {
+                Ok(found) => {
+                    let found: HashSet<Pubkey> = found.into_iter().collect();
+                    let gone: Vec<Pubkey> = targets
+                        .iter()
+                        .filter(|(address, owner)| {
+                            **owner == Some(*wallet) && !found.contains(*address)
+                        })
+                        .map(|(address, _)| *address)
+                        .collect();
+                    for address in gone {
+                        targets.remove(&address);
+                        self.remove_position(&address).await;
+                    }
+                    targets.extend(found.into_iter().map(|address| (address, Some(*wallet))));
+                }
+                Err(e) => {
+                    warn!(wallet = %wallet, error = %e, "Failed to discover positions");
+                    errors.push(format!("wallet {wallet}: {e:#}"));
+                }
+            }
+        }
+
+        let targets: Vec<_> = targets.into_iter().collect();
+        if let Err(e) = self.refresh(&targets).await {
+            errors.push(format!("{e:#}"));
+        }
+
+        if !errors.is_empty() {
+            anyhow::bail!(errors.join("; "));
+        }
+        Ok(())
+    }
+
+    /// Reads, values and stores positions, given with their owner if known.
+    async fn refresh(&self, targets: &[(Pubkey, Option<Pubkey>)]) -> anyhow::Result<()> {
+        let mut errors = Vec::new();
+        let mut snapshots = Vec::with_capacity(targets.len());
+
+        for (address, owner) in targets {
+            match self.position_reader.get_snapshot(address).await {
+                Ok(mut snapshot) => {
+                    snapshot.position.owner = *owner;
+                    snapshots.push(snapshot);
+                }
+                Err(e) => {
+                    warn!(position = %address, error = %e, "Failed to read position");
+                    errors.push(format!("position {address}: {e:#}"));
+                }
+            }
+        }
+
+        let prices = match self.fetch_prices(&snapshots).await {
+            Ok(prices) => prices,
+            Err(e) => {
+                warn!(error = %e, "Failed to get prices");
+                errors.push(format!("prices: {e:#}"));
+                HashMap::new()
+            }
         };
 
-        for address in position_addresses {
-            if let Err(e) = self.update_position(&address).await {
-                error!(
-                    position = %address,
-                    error = %e,
-                    "Failed to update position"
-                );
-            }
+        for snapshot in snapshots {
+            self.apply(snapshot, &prices).await;
         }
 
+        if !errors.is_empty() {
+            anyhow::bail!(errors.join("; "));
+        }
         Ok(())
     }
 
-    /// Updates a single position.
-    async fn update_position(&self, address: &Pubkey) -> anyhow::Result<()> {
-        let snapshot = self.position_reader.get_snapshot(address).await?;
-        let position = snapshot.position;
+    /// Gets the prices of every token in the snapshots.
+    async fn fetch_prices(
+        &self,
+        snapshots: &[PositionSnapshot],
+    ) -> anyhow::Result<HashMap<Pubkey, Decimal>> {
+        let Some(source) = &self.prices else {
+            return Ok(HashMap::new());
+        };
+        let mints: HashSet<Pubkey> = snapshots
+            .iter()
+            .flat_map(|s| [s.pool.token_mint_a, s.pool.token_mint_b])
+            .collect();
+        if mints.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mints: Vec<Pubkey> = mints.into_iter().collect();
+        source.usd_prices(&mints).await
+    }
 
-        // Check if in range
+    /// Stores a snapshot and sends its alerts.
+    async fn apply(&self, snapshot: PositionSnapshot, prices: &HashMap<Pubkey, Decimal>) {
+        let now = chrono::Utc::now();
+        let address = snapshot.position.address;
         let in_range = snapshot
             .pool
-            .is_tick_in_range(position.tick_lower, position.tick_upper);
+            .is_tick_in_range(snapshot.position.tick_lower, snapshot.position.tick_upper);
+        let previous = self.get_position(&address).await;
 
-        // Update position state
-        let mut positions = self.positions.write().await;
-        if let Some(monitored) = positions.get_mut(address) {
-            let was_in_range = monitored.in_range;
+        let price_a = prices.get(&snapshot.pool.token_mint_a);
+        let price_b = prices.get(&snapshot.pool.token_mint_b);
+        let valued = match (price_a, price_b) {
+            (Some(a), Some(b)) => self.pnl_tracker.lock().await.update(&snapshot, *a, *b, now),
+            _ => None,
+        };
+        // Without prices keep the last value: `valued_at` tells how old it is
+        let fresh = valued.is_some();
+        let pnl = valued.unwrap_or_else(|| {
+            debug!(position = %address, "Position not valued");
+            previous.as_ref().map(|p| p.pnl.clone()).unwrap_or_default()
+        });
 
-            monitored.on_chain = position.clone();
-            monitored.in_range = in_range;
-            monitored.last_updated = chrono::Utc::now();
+        let position = MonitoredPosition {
+            address,
+            pool: snapshot.position.pool,
+            on_chain: snapshot.position,
+            pnl,
+            in_range,
+            last_updated: now,
+        };
+        self.positions
+            .write()
+            .await
+            .insert(address, position.clone());
 
-            // Update PnL
-            monitored.pnl.fees_earned_a = snapshot.fees_a;
-            monitored.pnl.fees_earned_b = snapshot.fees_b;
+        let context = RuleContext {
+            position: address,
+            pool: position.pool,
+            in_range,
+            was_in_range: previous.map_or(in_range, |p| p.in_range),
+            pnl: if fresh {
+                position.pnl.clone()
+            } else {
+                PositionPnL::default()
+            },
+            hours_since_rebalance: 0,
+        };
+        self.emit(MonitorEvent::Updated(Box::new(position)));
 
-            debug!(
-                position = %address,
-                in_range = in_range,
-                amount_a = snapshot.amount_a,
-                amount_b = snapshot.amount_b,
-                "Updated position state"
-            );
-
-            // Check for range exit
-            if was_in_range && !in_range && self.config.range_exit_alert {
-                warn!(
-                    position = %address,
-                    "Position exited range"
-                );
-                // TODO: Trigger alert
-            }
+        let alerts = self.rules.lock().await.evaluate(&context);
+        for alert in alerts {
+            self.notifiers.notify_all(&alert).await;
+            self.emit(MonitorEvent::Alert(Box::new(alert)));
         }
-
-        Ok(())
     }
 
-    /// Starts the monitoring loop.
-    pub async fn start(&self) {
-        let poll_interval = Duration::from_secs(self.config.poll_interval_secs);
-        let mut ticker = interval(poll_interval);
+    fn emit(&self, event: MonitorEvent) {
+        if let Some(callback) = &self.on_event {
+            callback(event);
+        }
+    }
+
+    /// Runs the monitoring loop, reporting each cycle to the circuit breaker.
+    ///
+    /// Reading is safe, so it keeps going while the breaker is open: that is how
+    /// the breaker finds out that the problem is over.
+    pub async fn run(&self, breaker: &CircuitBreaker) {
+        // An interval of zero panics
+        let period = Duration::from_secs(self.config.poll_interval_secs.max(1));
+        let mut ticker = interval(period);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         info!(
-            interval_secs = self.config.poll_interval_secs,
+            interval_secs = period.as_secs(),
+            wallets = self.wallets.len(),
             "Starting position monitor"
         );
 
         loop {
             ticker.tick().await;
+            // Moves an open breaker to half open once its timeout is over
+            breaker.is_allowed().await;
 
-            if let Err(e) = self.update_all().await {
-                error!(error = %e, "Monitor update failed");
+            match self.update_all().await {
+                Ok(()) => breaker.record_success().await,
+                Err(e) => {
+                    error!(error = %e, "Monitor update failed");
+                    breaker.record_failure().await;
+                }
             }
         }
-    }
-
-    /// Adds an alert rule.
-    pub fn add_alert_rule(&mut self, rule: AlertRule) {
-        self.alert_rules.push(rule);
-    }
-
-    /// Sets the alert callback.
-    pub fn set_alert_callback<F>(&mut self, callback: F)
-    where
-        F: Fn(Alert) + Send + Sync + 'static,
-    {
-        self.alert_callback = Some(Box::new(callback));
     }
 
     /// Gets aggregate portfolio metrics.
@@ -301,4 +447,90 @@ pub struct PortfolioMetrics {
     pub total_pnl_usd: Decimal,
     /// Average IL percentage.
     pub avg_il_pct: Decimal,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::pnl_tracker::tests::snapshot;
+    use super::*;
+    use crate::alerts::AlertType;
+    use crate::emergency::{CircuitBreakerConfig, CircuitState};
+    use rust_decimal_macros::dec;
+    use std::sync::Mutex as StdMutex;
+
+    type Events = Arc<StdMutex<Vec<MonitorEvent>>>;
+
+    fn monitor() -> (PositionMonitor, Events) {
+        // Nothing listens on port 1, so every RPC call fails
+        let provider = Arc::new(RpcProvider::new(RpcConfig {
+            primary_url: "http://127.0.0.1:1".to_string(),
+            max_retries: 0,
+            ..RpcConfig::default()
+        }));
+        let events = Events::default();
+        let sink = events.clone();
+        let monitor = PositionMonitor::new(provider, MonitorConfig::default())
+            .with_event_callback(move |event| sink.lock().unwrap().push(event));
+        (monitor, events)
+    }
+
+    fn prices(snapshot: &PositionSnapshot) -> HashMap<Pubkey, Decimal> {
+        HashMap::from([
+            (snapshot.pool.token_mint_a, dec!(50)),
+            (snapshot.pool.token_mint_b, dec!(1)),
+        ])
+    }
+
+    #[tokio::test]
+    async fn leaving_the_range_sends_one_alert() {
+        let (monitor, events) = monitor();
+        let mut snapshot = snapshot(1_000_000_000, 0);
+        let prices = prices(&snapshot);
+
+        monitor.apply(snapshot.clone(), &prices).await;
+        snapshot.pool.tick_current = 64;
+        monitor.apply(snapshot.clone(), &prices).await;
+        monitor.apply(snapshot.clone(), &prices).await;
+
+        let events = events.lock().unwrap();
+        let alerts: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                MonitorEvent::Alert(alert) => Some(alert.alert_type.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(alerts, [AlertType::RangeExit]);
+    }
+
+    #[tokio::test]
+    async fn positions_without_prices_have_no_value() {
+        let (monitor, _) = monitor();
+        let snapshot = snapshot(1_000_000_000, 0);
+        let address = snapshot.position.address;
+
+        monitor.apply(snapshot.clone(), &HashMap::new()).await;
+        let position = monitor.get_position(&address).await.unwrap();
+        assert!(position.pnl.valued_at.is_none());
+
+        monitor.apply(snapshot.clone(), &prices(&snapshot)).await;
+        let valued = monitor.get_position(&address).await.unwrap().pnl;
+        assert_eq!(valued.current_value_usd, dec!(50));
+
+        // Losing the prices keeps the last value and its date
+        monitor.apply(snapshot, &HashMap::new()).await;
+        let stale = monitor.get_position(&address).await.unwrap().pnl;
+        assert_eq!(stale.valued_at, valued.valued_at);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failures_open_the_circuit_breaker() {
+        let (monitor, _) = monitor();
+        let monitor = monitor.with_wallets(vec![Pubkey::new_unique()]);
+        let breaker = CircuitBreaker::new(CircuitBreakerConfig::default());
+
+        let _ = tokio::time::timeout(Duration::from_secs(600), monitor.run(&breaker)).await;
+
+        assert_ne!(breaker.state().await, CircuitState::Closed);
+    }
 }

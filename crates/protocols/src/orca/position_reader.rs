@@ -6,7 +6,7 @@ use super::account::{decode_position, decode_tick_array, decode_whirlpool};
 use super::pool_reader::WhirlpoolState;
 use crate::rpc::RpcProvider;
 use anyhow::{Context, Result, anyhow, ensure};
-use orca_whirlpools_client::{Position, TickArray, get_tick_array_address};
+use orca_whirlpools_client::{Position, TickArray, get_position_address, get_tick_array_address};
 use orca_whirlpools_core::{
     TickArrayFacade, TickFacade, collect_fees_quote, get_tick_array_start_tick_index,
     get_tick_index_in_array, is_tick_index_in_bounds, try_get_token_estimates_from_liquidity,
@@ -87,6 +87,18 @@ impl OnChainPosition {
     }
 }
 
+/// Token programs that can hold a position NFT.
+const TOKEN_PROGRAMS: [&str; 2] = [
+    "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+];
+
+/// Accounts per `getMultipleAccounts` request.
+const MAX_ACCOUNTS: usize = 100;
+
+/// Offset of the decimals in a mint account, for both token programs.
+const MINT_DECIMALS_OFFSET: usize = 44;
+
 /// A position and its pool, read at the same slot.
 #[derive(Debug, Clone)]
 pub struct PositionSnapshot {
@@ -104,17 +116,27 @@ pub struct PositionSnapshot {
     pub fees_a: u64,
     /// Uncollected fees in token B.
     pub fees_b: u64,
+    /// Decimals of token A.
+    pub decimals_a: u8,
+    /// Decimals of token B.
+    pub decimals_b: u8,
 }
 
 impl PositionSnapshot {
     /// Builds a snapshot from accounts read at the same slot.
-    fn from_accounts(
-        address: Pubkey,
-        position: &Account,
-        pool: &Account,
-        tick_array_lower: &Account,
-        tick_array_upper: &Account,
-    ) -> Result<Self> {
+    fn from_accounts(address: Pubkey, accounts: &[Account]) -> Result<Self> {
+        let [
+            position,
+            pool,
+            tick_array_lower,
+            tick_array_upper,
+            mint_a,
+            mint_b,
+        ] = accounts
+        else {
+            return Err(anyhow!("Unexpected number of accounts"));
+        };
+
         let position = decode_position(position)?;
         let whirlpool = decode_whirlpool(pool)?;
         let spacing = whirlpool.tick_spacing;
@@ -143,8 +165,19 @@ impl PositionSnapshot {
             amount_b,
             fees_a: fees.fee_owed_a,
             fees_b: fees.fee_owed_b,
+            decimals_a: mint_decimals(mint_a)?,
+            decimals_b: mint_decimals(mint_b)?,
         })
     }
+}
+
+/// Reads the decimals of a mint account.
+fn mint_decimals(account: &Account) -> Result<u8> {
+    account
+        .data
+        .get(MINT_DECIMALS_OFFSET)
+        .copied()
+        .context("Malformed mint account")
 }
 
 /// Finds a tick in its tick array.
@@ -163,6 +196,13 @@ fn tick_array_address(pool: &Pubkey, tick: i32, spacing: u16) -> Result<Pubkey> 
     let start = get_tick_array_start_tick_index(tick, spacing);
     let (address, _) = get_tick_array_address(&pool.to_bytes().into(), start, None)
         .map_err(|_| anyhow!("No tick array address for tick {tick}"))?;
+    Ok(Pubkey::new_from_array(address.to_bytes()))
+}
+
+/// Derives the address of the position that belongs to an NFT.
+fn position_address(mint: &Pubkey) -> Result<Pubkey> {
+    let (address, _) = get_position_address(&mint.to_bytes().into(), None)
+        .map_err(|_| anyhow!("No position address for mint {mint}"))?;
     Ok(Pubkey::new_from_array(address.to_bytes()))
 }
 
@@ -208,7 +248,8 @@ impl PositionReader {
         // These two reads only locate the accounts: all of them are read again together
         let position = decode_position(&self.provider.get_account(position_address).await?)?;
         let pool = Pubkey::new_from_array(position.whirlpool.to_bytes());
-        let spacing = decode_whirlpool(&self.provider.get_account(&pool).await?)?.tick_spacing;
+        let whirlpool = decode_whirlpool(&self.provider.get_account(&pool).await?)?;
+        let spacing = whirlpool.tick_spacing;
         ensure!(spacing > 0, "Pool {pool} has no tick spacing");
 
         let addresses = [
@@ -216,6 +257,8 @@ impl PositionReader {
             pool,
             tick_array_address(&pool, position.tick_lower_index, spacing)?,
             tick_array_address(&pool, position.tick_upper_index, spacing)?,
+            Pubkey::new_from_array(whirlpool.token_mint_a.to_bytes()),
+            Pubkey::new_from_array(whirlpool.token_mint_b.to_bytes()),
         ];
         let accounts = self
             .provider
@@ -227,11 +270,41 @@ impl PositionReader {
                 account.with_context(|| format!("Account not found: {address}"))
             })
             .collect::<Result<Vec<_>>>()?;
-        let [position, pool, lower, upper] = accounts.as_slice() else {
-            return Err(anyhow!("Unexpected number of accounts"));
-        };
 
-        PositionSnapshot::from_accounts(*position_address, position, pool, lower, upper)
+        PositionSnapshot::from_accounts(*position_address, &accounts)
+    }
+
+    /// Finds the positions of a wallet by the NFTs it holds.
+    ///
+    /// Positions inside bundles are not included.
+    ///
+    /// # Errors
+    /// Returns an error if the RPC fails. It never returns a partial list.
+    pub async fn get_positions_by_owner(&self, owner: &Pubkey) -> Result<Vec<Pubkey>> {
+        let mut candidates = Vec::new();
+        for program in TOKEN_PROGRAMS {
+            let program = Pubkey::from_str(program).context("Invalid token program")?;
+            for token in self.provider.get_token_balances(owner, &program).await? {
+                if token.amount == 1 && token.decimals == 0 {
+                    candidates.push(position_address(&token.mint)?);
+                }
+            }
+        }
+
+        // Other NFTs give addresses without a position account
+        let mut positions = Vec::new();
+        for chunk in candidates.chunks(MAX_ACCOUNTS) {
+            let accounts = self.provider.get_multiple_accounts(chunk).await?;
+            for (address, account) in chunk.iter().zip(accounts) {
+                if account.is_some_and(|a| decode_position(&a).is_ok()) {
+                    positions.push(*address);
+                }
+            }
+        }
+
+        debug!(owner = %owner, count = positions.len(), "Found positions");
+
+        Ok(positions)
     }
 }
 
@@ -243,10 +316,14 @@ mod tests {
     fn snapshot() -> PositionSnapshot {
         PositionSnapshot::from_accounts(
             Pubkey::from_str(fixtures::POSITION_ADDRESS).unwrap(),
-            &fixtures::position(),
-            &fixtures::pool(),
-            &fixtures::tick_array_lower(),
-            &fixtures::tick_array_upper(),
+            &[
+                fixtures::position(),
+                fixtures::pool(),
+                fixtures::tick_array_lower(),
+                fixtures::tick_array_upper(),
+                fixtures::mint(9),
+                fixtures::mint(6),
+            ],
         )
         .unwrap()
     }
@@ -264,6 +341,13 @@ mod tests {
         assert_eq!(snapshot.amount_b, 1_963_228_037);
         assert_eq!(snapshot.fees_a, 198_876_097);
         assert_eq!(snapshot.fees_b, 11_645_205);
+        assert_eq!((snapshot.decimals_a, snapshot.decimals_b), (9, 6));
+    }
+
+    #[test]
+    fn position_address_comes_from_its_nft() {
+        let address = position_address(&snapshot().position.mint).unwrap();
+        assert_eq!(address.to_string(), fixtures::POSITION_ADDRESS);
     }
 
     #[test]

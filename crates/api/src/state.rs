@@ -1,6 +1,7 @@
 //! Application state shared across handlers.
 
 use crate::auth::AuthConfig;
+use crate::tracking::{TrackingConfig, build_monitor};
 use clmm_lp_execution::prelude::{
     CircuitBreaker, LifecycleTracker, PositionMonitor, StrategyExecutor, TransactionManager,
 };
@@ -40,10 +41,6 @@ impl AppState {
     /// Creates a new application state.
     pub fn new(rpc_config: RpcConfig, api_config: ApiConfig) -> Self {
         let provider = Arc::new(RpcProvider::new(rpc_config));
-        let monitor = Arc::new(PositionMonitor::new(
-            provider.clone(),
-            clmm_lp_execution::prelude::MonitorConfig::default(),
-        ));
         let tx_manager = Arc::new(TransactionManager::new(
             provider.clone(),
             clmm_lp_execution::prelude::TransactionConfig::default(),
@@ -53,6 +50,12 @@ impl AppState {
 
         let (position_tx, _) = broadcast::channel(1000);
         let (alert_tx, _) = broadcast::channel(1000);
+        let monitor = Arc::new(build_monitor(
+            provider.clone(),
+            &api_config.tracking,
+            position_tx.clone(),
+            alert_tx.clone(),
+        ));
 
         let dry_run = api_config.dry_run;
 
@@ -114,6 +117,8 @@ pub struct ApiConfig {
     pub trust_proxy: bool,
     /// Whether operations are only simulated.
     pub dry_run: bool,
+    /// Wallet tracking.
+    pub tracking: TrackingConfig,
 }
 
 impl Default for ApiConfig {
@@ -126,6 +131,7 @@ impl Default for ApiConfig {
             rate_limit_per_minute: 100,
             trust_proxy: false,
             dry_run: true,
+            tracking: TrackingConfig::default(),
         }
     }
 }

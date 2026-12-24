@@ -1,9 +1,13 @@
 //! Alert rules engine.
 
 use super::{Alert, AlertLevel, AlertType};
-use crate::monitor::PositionPnL;
+use crate::monitor::{MonitorConfig, PositionPnL};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use solana_sdk::pubkey::Pubkey;
+
+/// Cooldown of the alerts that stay true for a long time.
+const THRESHOLD_COOLDOWN_SECS: u64 = 6 * 3600;
 
 /// Alert rule configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,13 +76,13 @@ pub enum RuleCondition {
     RangeExit,
     /// Position enters range.
     RangeEntry,
-    /// IL exceeds threshold.
+    /// IL exceeds a fraction (0.05 is 5%).
     ILExceeds(Decimal),
     /// PnL exceeds threshold (positive).
     PnLExceeds(Decimal),
     /// PnL below threshold (negative).
     PnLBelow(Decimal),
-    /// Fees exceed threshold.
+    /// Pending fees exceed a value in USD.
     FeesExceed(Decimal),
     /// Time since last rebalance exceeds hours.
     TimeSinceRebalance(u64),
@@ -91,6 +95,10 @@ pub enum RuleCondition {
 /// Context for evaluating rules.
 #[derive(Debug, Clone)]
 pub struct RuleContext {
+    /// Position address.
+    pub position: Pubkey,
+    /// Pool address.
+    pub pool: Pubkey,
     /// Whether position is in range.
     pub in_range: bool,
     /// Whether position was in range before.
@@ -105,8 +113,8 @@ pub struct RuleContext {
 pub struct RulesEngine {
     /// Configured rules.
     rules: Vec<AlertRule>,
-    /// Last trigger times for cooldown.
-    last_triggers: std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+    /// Last trigger times for cooldown, by rule and position.
+    last_triggers: std::collections::HashMap<(String, Pubkey), chrono::DateTime<chrono::Utc>>,
 }
 
 impl RulesEngine {
@@ -140,7 +148,8 @@ impl RulesEngine {
             }
 
             // Check cooldown
-            if let Some(last) = self.last_triggers.get(&rule.name) {
+            let key = (rule.name.clone(), context.position);
+            if let Some(last) = self.last_triggers.get(&key) {
                 let elapsed = (now - *last).num_seconds() as u64;
                 if elapsed < rule.cooldown_secs {
                     continue;
@@ -150,11 +159,13 @@ impl RulesEngine {
             // Evaluate condition
             if self.evaluate_condition(&rule.condition, context) {
                 let message = self.format_message(&rule.message_template, context);
-                let alert = Alert::new(rule.level, rule.alert_type.clone(), message);
+                let alert = Alert::new(rule.level, rule.alert_type.clone(), message)
+                    .with_position(&context.position)
+                    .with_pool(&context.pool);
                 alerts.push(alert);
 
                 // Update last trigger time
-                self.last_triggers.insert(rule.name.clone(), now);
+                self.last_triggers.insert(key, now);
             }
         }
 
@@ -167,10 +178,10 @@ impl RulesEngine {
         match condition {
             RuleCondition::RangeExit => context.was_in_range && !context.in_range,
             RuleCondition::RangeEntry => !context.was_in_range && context.in_range,
-            RuleCondition::ILExceeds(threshold) => context.pnl.il_pct.abs() > *threshold,
+            RuleCondition::ILExceeds(threshold) => -context.pnl.il_pct > *threshold,
             RuleCondition::PnLExceeds(threshold) => context.pnl.net_pnl_pct > *threshold,
             RuleCondition::PnLBelow(threshold) => context.pnl.net_pnl_pct < *threshold,
-            RuleCondition::FeesExceed(threshold) => context.pnl.fees_usd > *threshold,
+            RuleCondition::FeesExceed(threshold) => context.pnl.pending_fees_usd > *threshold,
             RuleCondition::TimeSinceRebalance(hours) => context.hours_since_rebalance > *hours,
             RuleCondition::And(a, b) => {
                 self.evaluate_condition(a, context) && self.evaluate_condition(b, context)
@@ -184,50 +195,93 @@ impl RulesEngine {
     /// Formats a message template with context values.
     fn format_message(&self, template: &str, context: &RuleContext) -> String {
         template
-            .replace("{il_pct}", &format!("{:.2}%", context.pnl.il_pct))
+            .replace(
+                "{il_pct}",
+                &format!("{:.2}%", context.pnl.il_pct * Decimal::ONE_HUNDRED),
+            )
             .replace("{pnl_pct}", &format!("{:.2}%", context.pnl.net_pnl_pct))
             .replace("{pnl_usd}", &format!("${:.2}", context.pnl.net_pnl_usd))
-            .replace("{fees_usd}", &format!("${:.2}", context.pnl.fees_usd))
+            .replace(
+                "{fees_usd}",
+                &format!("${:.2}", context.pnl.pending_fees_usd),
+            )
             .replace("{in_range}", if context.in_range { "yes" } else { "no" })
     }
 
-    /// Creates default rules.
+    /// Forgets the cooldowns of a position.
+    pub fn forget(&mut self, position: &Pubkey) {
+        self.last_triggers.retain(|(_, p), _| p != position);
+    }
+
+    /// Creates the rules enabled in the monitor configuration.
     #[must_use]
-    pub fn with_defaults(mut self) -> Self {
-        // Range exit warning
-        self.add_rule(
-            AlertRule::new(
-                "range_exit",
-                RuleCondition::RangeExit,
-                AlertLevel::Warning,
-                AlertType::RangeExit,
-            )
-            .with_message("Position exited price range"),
-        );
+    pub fn from_config(config: &MonitorConfig) -> Self {
+        let mut engine = Self::new();
+        if !config.alerts_enabled {
+            return engine;
+        }
 
-        // IL warning at 5%
-        self.add_rule(
-            AlertRule::new(
-                "il_warning",
-                RuleCondition::ILExceeds(Decimal::new(5, 2)),
-                AlertLevel::Warning,
-                AlertType::ILThreshold,
-            )
-            .with_message("IL exceeded 5%: {il_pct}"),
-        );
+        if config.range_exit_alert {
+            engine.add_rule(
+                AlertRule::new(
+                    "range_exit",
+                    RuleCondition::RangeExit,
+                    AlertLevel::Warning,
+                    AlertType::RangeExit,
+                )
+                .with_message("Position is out of range and earns no fees"),
+            );
+            engine.add_rule(
+                AlertRule::new(
+                    "range_entry",
+                    RuleCondition::RangeEntry,
+                    AlertLevel::Info,
+                    AlertType::RangeEntry,
+                )
+                .with_message("Position is back in range"),
+            );
+        }
 
-        // IL critical at 10%
-        self.add_rule(
-            AlertRule::new(
-                "il_critical",
-                RuleCondition::ILExceeds(Decimal::new(10, 2)),
-                AlertLevel::Critical,
-                AlertType::ILThreshold,
-            )
-            .with_message("IL exceeded 10%: {il_pct}"),
-        );
+        if let Some(threshold) = config.il_warning_threshold {
+            engine.add_rule(
+                AlertRule::new(
+                    "il_warning",
+                    RuleCondition::ILExceeds(threshold),
+                    AlertLevel::Warning,
+                    AlertType::ILThreshold,
+                )
+                .with_message("Impermanent loss is high: {il_pct}")
+                .with_cooldown(THRESHOLD_COOLDOWN_SECS),
+            );
+        }
 
-        self
+        if let Some(threshold) = config.il_critical_threshold {
+            engine.add_rule(
+                AlertRule::new(
+                    "il_critical",
+                    RuleCondition::ILExceeds(threshold),
+                    AlertLevel::Critical,
+                    AlertType::ILThreshold,
+                )
+                .with_message("Impermanent loss is critical: {il_pct}")
+                .with_cooldown(THRESHOLD_COOLDOWN_SECS),
+            );
+        }
+
+        if let Some(threshold) = config.pending_fees_alert_usd {
+            engine.add_rule(
+                AlertRule::new(
+                    "pending_fees",
+                    RuleCondition::FeesExceed(threshold),
+                    AlertLevel::Info,
+                    AlertType::FeesMilestone,
+                )
+                .with_message("Fees ready to collect: {fees_usd}")
+                .with_cooldown(THRESHOLD_COOLDOWN_SECS),
+            );
+        }
+
+        engine
     }
 }
 
@@ -268,6 +322,8 @@ mod tests {
         );
 
         let context = RuleContext {
+            position: Pubkey::new_unique(),
+            pool: Pubkey::new_unique(),
             in_range: false,
             was_in_range: true,
             pnl: PositionPnL::default(),
@@ -277,5 +333,60 @@ mod tests {
         let alerts = engine.evaluate(&context);
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].level, AlertLevel::Warning);
+    }
+
+    #[test]
+    fn cooldowns_are_per_position() {
+        let mut engine = RulesEngine::from_config(&MonitorConfig::default());
+        let mut context = RuleContext {
+            position: Pubkey::new_unique(),
+            pool: Pubkey::new_unique(),
+            in_range: false,
+            was_in_range: true,
+            pnl: PositionPnL::default(),
+            hours_since_rebalance: 0,
+        };
+
+        assert_eq!(engine.evaluate(&context).len(), 1);
+        assert_eq!(engine.evaluate(&context).len(), 0);
+
+        context.position = Pubkey::new_unique();
+        let alerts = engine.evaluate(&context);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].position, Some(context.position.to_string()));
+    }
+
+    #[test]
+    fn thresholds_use_the_loss_and_the_pending_fees() {
+        let mut engine = RulesEngine::from_config(&MonitorConfig {
+            pending_fees_alert_usd: Some(Decimal::TEN),
+            ..MonitorConfig::default()
+        });
+        let context = RuleContext {
+            position: Pubkey::new_unique(),
+            pool: Pubkey::new_unique(),
+            in_range: true,
+            was_in_range: true,
+            pnl: PositionPnL {
+                il_pct: Decimal::new(-6, 2),
+                pending_fees_usd: Decimal::from(12),
+                ..PositionPnL::default()
+            },
+            hours_since_rebalance: 0,
+        };
+
+        let messages: Vec<_> = engine
+            .evaluate(&context)
+            .into_iter()
+            .map(|a| a.message)
+            .collect();
+
+        assert_eq!(
+            messages,
+            [
+                "Impermanent loss is high: -6.00%",
+                "Fees ready to collect: $12.00"
+            ]
+        );
     }
 }

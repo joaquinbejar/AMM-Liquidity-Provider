@@ -3,6 +3,7 @@
 use super::{HealthChecker, RpcConfig};
 use anyhow::{Context, Result};
 use solana_client::nonblocking::rpc_client::RpcClient;
+use solana_client::rpc_request::TokenAccountsFilter;
 use solana_sdk::account::Account;
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::Signature;
@@ -12,6 +13,30 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tokio::time::sleep;
 use tracing::{debug, info, warn};
+
+/// Balance of a token account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenBalance {
+    /// Token mint.
+    pub mint: Pubkey,
+    /// Raw amount.
+    pub amount: u64,
+    /// Decimals of the mint.
+    pub decimals: u8,
+}
+
+impl TokenBalance {
+    /// Reads the `jsonParsed` encoding of a token account.
+    fn from_parsed(data: &serde_json::Value) -> Option<Self> {
+        let info = data.pointer("/parsed/info")?;
+        let token_amount = info.get("tokenAmount")?;
+        Some(Self {
+            mint: info.get("mint")?.as_str()?.parse().ok()?,
+            amount: token_amount.get("amount")?.as_str()?.parse().ok()?,
+            decimals: token_amount.get("decimals")?.as_u64()?.try_into().ok()?,
+        })
+    }
+}
 
 /// RPC provider with automatic failover and health checking.
 pub struct RpcProvider {
@@ -197,6 +222,32 @@ impl RpcProvider {
         .await
     }
 
+    /// Gets the token accounts of a wallet for one token program.
+    pub async fn get_token_balances(
+        &self,
+        owner: &Pubkey,
+        token_program: &Pubkey,
+    ) -> Result<Vec<TokenBalance>> {
+        let (owner, program) = (*owner, *token_program);
+        let accounts = self
+            .execute_with_retry(|client| async move {
+                client
+                    .get_token_accounts_by_owner(&owner, TokenAccountsFilter::ProgramId(program))
+                    .await
+                    .context("Failed to get token accounts")
+            })
+            .await?;
+
+        accounts
+            .iter()
+            .map(|keyed| {
+                let data = serde_json::to_value(&keyed.account.data)?;
+                TokenBalance::from_parsed(&data)
+                    .with_context(|| format!("Unexpected token account: {}", keyed.pubkey))
+            })
+            .collect()
+    }
+
     /// Gets the balance of an account in lamports.
     pub async fn get_balance(&self, address: &Pubkey) -> Result<u64> {
         let addr = *address;
@@ -328,6 +379,28 @@ mod tests {
         assert_eq!(calculate_backoff(2, 100, 5000), 400);
         assert_eq!(calculate_backoff(3, 100, 5000), 800);
         assert_eq!(calculate_backoff(10, 100, 5000), 5000); // Capped at max
+    }
+
+    #[test]
+    fn parses_token_accounts() {
+        let mint = Pubkey::new_unique();
+        let data = serde_json::json!({
+            "program": "spl-token",
+            "parsed": {"type": "account", "info": {
+                "mint": mint.to_string(),
+                "tokenAmount": {"amount": "1", "decimals": 0, "uiAmountString": "1"}
+            }}
+        });
+
+        assert_eq!(
+            TokenBalance::from_parsed(&data),
+            Some(TokenBalance {
+                mint,
+                amount: 1,
+                decimals: 0
+            })
+        );
+        assert_eq!(TokenBalance::from_parsed(&serde_json::json!({})), None);
     }
 
     #[tokio::test]

@@ -1,221 +1,319 @@
 //! PnL tracking for LP positions.
+//!
+//! PnL is measured from a baseline: the first time a position is seen, or the
+//! last time its liquidity changed. The chain does not store the entry price.
 
-use clmm_lp_domain::metrics::impermanent_loss::calculate_il_concentrated;
+use clmm_lp_protocols::prelude::PositionSnapshot;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
+use solana_sdk::pubkey::Pubkey;
 use std::collections::HashMap;
-use tracing::debug;
+use tracing::info;
 
-/// Entry state for a position.
-#[derive(Debug, Clone)]
-pub struct PositionEntry {
-    /// Entry price.
-    pub entry_price: Decimal,
+/// USD value and PnL of a position.
+#[derive(Debug, Clone, Default)]
+pub struct PositionPnL {
+    /// When the position was last valued. `None` until there are prices for it.
+    pub valued_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Start of the PnL.
+    pub tracked_since: Option<chrono::DateTime<chrono::Utc>>,
     /// Entry value in USD.
     pub entry_value_usd: Decimal,
-    /// Entry timestamp.
-    pub entry_timestamp: chrono::DateTime<chrono::Utc>,
-    /// Initial token A amount.
-    pub initial_amount_a: u64,
-    /// Initial token B amount.
-    pub initial_amount_b: u64,
-    /// Lower tick at entry.
-    pub tick_lower: i32,
-    /// Upper tick at entry.
-    pub tick_upper: i32,
-}
-
-/// PnL calculation result.
-#[derive(Debug, Clone, Default)]
-pub struct PnLResult {
-    /// Current position value in USD.
+    /// Current value in USD, without fees.
     pub current_value_usd: Decimal,
-    /// HODL value (if tokens were held instead of LP).
+    /// Value in USD of holding the entry tokens instead.
     pub hodl_value_usd: Decimal,
-    /// Impermanent loss in USD.
-    pub il_usd: Decimal,
-    /// Impermanent loss percentage.
-    pub il_pct: Decimal,
-    /// Total fees earned in USD.
+    /// Uncollected fees in token A.
+    pub pending_fees_a: u64,
+    /// Uncollected fees in token B.
+    pub pending_fees_b: u64,
+    /// Uncollected fees in USD.
+    pub pending_fees_usd: Decimal,
+    /// Fees earned in token A since `tracked_since`, collected or not.
+    pub fees_earned_a: u64,
+    /// Fees earned in token B since `tracked_since`, collected or not.
+    pub fees_earned_b: u64,
+    /// Fees earned in USD, at current prices.
     pub fees_usd: Decimal,
-    /// Net PnL in USD (value change + fees - IL).
+    /// Impermanent loss as a fraction of the HODL value (-0.05 is a 5% loss).
+    pub il_pct: Decimal,
+    /// Net PnL in USD: value change plus earned fees.
     pub net_pnl_usd: Decimal,
-    /// Net PnL percentage.
+    /// Net PnL percentage (5 is 5%).
     pub net_pnl_pct: Decimal,
-    /// Performance vs HODL.
-    pub vs_hodl_usd: Decimal,
-    /// Annualized return.
+    /// Annualized return percentage.
     pub apy: Decimal,
 }
 
+/// Fees of one token since the baseline.
+#[derive(Debug, Clone, Copy)]
+struct FeeCounter {
+    baseline: u64,
+    last_pending: u64,
+    collected: u64,
+}
+
+impl FeeCounter {
+    fn new(pending: u64) -> Self {
+        Self {
+            baseline: pending,
+            last_pending: pending,
+            collected: 0,
+        }
+    }
+
+    /// Updates the pending fees and returns the earned ones.
+    fn update(&mut self, pending: u64) -> u64 {
+        // Pending fees only go down when they are collected
+        if pending < self.last_pending {
+            self.collected = self.collected.saturating_add(self.last_pending);
+        }
+        self.last_pending = pending;
+        self.collected
+            .saturating_add(pending)
+            .saturating_sub(self.baseline)
+    }
+}
+
+/// Baseline of a position.
+#[derive(Debug, Clone)]
+struct Entry {
+    since: chrono::DateTime<chrono::Utc>,
+    liquidity: u128,
+    amount_a: u64,
+    amount_b: u64,
+    value_usd: Decimal,
+    fees_a: FeeCounter,
+    fees_b: FeeCounter,
+}
+
 /// Tracks PnL for multiple positions.
+#[derive(Debug, Default)]
 pub struct PnLTracker {
-    /// Entry states for positions.
-    entries: HashMap<String, PositionEntry>,
+    /// Baselines by position.
+    entries: HashMap<Pubkey, Entry>,
 }
 
 impl PnLTracker {
     /// Creates a new PnL tracker.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-        }
+        Self::default()
     }
 
-    /// Records a position entry.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_entry(
+    /// Values a position, setting its baseline if needed.
+    ///
+    /// Returns `None` if a value does not fit in a `Decimal`.
+    pub fn update(
         &mut self,
-        position_address: &str,
-        entry_price: Decimal,
-        entry_value_usd: Decimal,
-        amount_a: u64,
-        amount_b: u64,
-        tick_lower: i32,
-        tick_upper: i32,
-    ) {
-        let entry = PositionEntry {
-            entry_price,
-            entry_value_usd,
-            entry_timestamp: chrono::Utc::now(),
-            initial_amount_a: amount_a,
-            initial_amount_b: amount_b,
-            tick_lower,
-            tick_upper,
-        };
-
-        self.entries.insert(position_address.to_string(), entry);
-
-        debug!(
-            position = position_address,
-            entry_price = %entry_price,
-            entry_value = %entry_value_usd,
-            "Recorded position entry"
-        );
-    }
-
-    /// Calculates PnL for a position.
-    #[allow(clippy::too_many_arguments)]
-    pub fn calculate_pnl(
-        &self,
-        position_address: &str,
-        current_price: Decimal,
-        current_amount_a: u64,
-        current_amount_b: u64,
-        fees_a: u64,
-        fees_b: u64,
+        snapshot: &PositionSnapshot,
         price_a_usd: Decimal,
         price_b_usd: Decimal,
-    ) -> Option<PnLResult> {
-        let entry = self.entries.get(position_address)?;
-
-        // Calculate current value
-        let current_value_usd = Decimal::from(current_amount_a) * price_a_usd
-            / Decimal::from(1_000_000_000u64)
-            + Decimal::from(current_amount_b) * price_b_usd / Decimal::from(1_000_000u64);
-
-        // Calculate HODL value (what if we just held the initial tokens)
-        let hodl_value_usd = Decimal::from(entry.initial_amount_a) * price_a_usd
-            / Decimal::from(1_000_000_000u64)
-            + Decimal::from(entry.initial_amount_b) * price_b_usd / Decimal::from(1_000_000u64);
-
-        // Calculate fees in USD
-        let fees_usd = Decimal::from(fees_a) * price_a_usd / Decimal::from(1_000_000_000u64)
-            + Decimal::from(fees_b) * price_b_usd / Decimal::from(1_000_000u64);
-
-        // Calculate IL
-        let lower_price = clmm_lp_protocols::prelude::tick_to_price(entry.tick_lower);
-        let upper_price = clmm_lp_protocols::prelude::tick_to_price(entry.tick_upper);
-
-        let il_pct_result =
-            calculate_il_concentrated(entry.entry_price, current_price, lower_price, upper_price);
-        let il_pct = il_pct_result.unwrap_or(Decimal::ZERO);
-
-        let il_usd = entry.entry_value_usd * il_pct.abs();
-
-        // Calculate net PnL
-        let value_change = current_value_usd - entry.entry_value_usd;
-        let net_pnl_usd = value_change + fees_usd;
-
-        let net_pnl_pct = if entry.entry_value_usd.is_zero() {
-            Decimal::ZERO
-        } else {
-            net_pnl_usd / entry.entry_value_usd * Decimal::from(100)
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<PositionPnL> {
+        let usd = |amount_a: u64, amount_b: u64| {
+            token_value(amount_a, snapshot.decimals_a, price_a_usd)?.checked_add(token_value(
+                amount_b,
+                snapshot.decimals_b,
+                price_b_usd,
+            )?)
         };
+        let value = usd(snapshot.amount_a, snapshot.amount_b)?;
+        let address = snapshot.position.address;
 
-        // Performance vs HODL
-        let vs_hodl_usd = current_value_usd + fees_usd - hodl_value_usd;
+        let changed = self
+            .entries
+            .get(&address)
+            .is_some_and(|e| e.liquidity != snapshot.position.liquidity);
+        if changed {
+            info!(position = %address, "Liquidity changed, PnL starts again");
+            self.entries.remove(&address);
+        }
+        let entry = self.entries.entry(address).or_insert_with(|| Entry {
+            since: now,
+            liquidity: snapshot.position.liquidity,
+            amount_a: snapshot.amount_a,
+            amount_b: snapshot.amount_b,
+            value_usd: value,
+            fees_a: FeeCounter::new(snapshot.fees_a),
+            fees_b: FeeCounter::new(snapshot.fees_b),
+        });
 
-        // Calculate APY
-        let duration = chrono::Utc::now() - entry.entry_timestamp;
-        let days = duration.num_days().max(1) as f64;
-        let apy = if days > 0.0 && !entry.entry_value_usd.is_zero() {
-            let daily_return = net_pnl_pct / Decimal::from_f64(days).unwrap_or(Decimal::ONE);
-            daily_return * Decimal::from(365)
-        } else {
-            Decimal::ZERO
-        };
+        let hodl = usd(entry.amount_a, entry.amount_b)?;
+        let fees_earned_a = entry.fees_a.update(snapshot.fees_a);
+        let fees_earned_b = entry.fees_b.update(snapshot.fees_b);
+        let fees_usd = usd(fees_earned_a, fees_earned_b)?;
+        let net_pnl_usd = value.checked_sub(entry.value_usd)?.checked_add(fees_usd)?;
 
-        Some(PnLResult {
-            current_value_usd,
-            hodl_value_usd,
-            il_usd,
-            il_pct,
+        let net_pnl_pct = ratio(net_pnl_usd, entry.value_usd)?.checked_mul(Decimal::ONE_HUNDRED)?;
+        // Less than a day is not annualized any further, it would only be noise
+        let days = (now - entry.since).as_seconds_f64() / 86_400.0;
+        let apy = net_pnl_pct
+            .checked_div(Decimal::from_f64(days.max(1.0))?)?
+            .checked_mul(Decimal::from(365))?;
+
+        Some(PositionPnL {
+            valued_at: Some(now),
+            tracked_since: Some(entry.since),
+            entry_value_usd: entry.value_usd,
+            current_value_usd: value,
+            hodl_value_usd: hodl,
+            pending_fees_a: snapshot.fees_a,
+            pending_fees_b: snapshot.fees_b,
+            pending_fees_usd: usd(snapshot.fees_a, snapshot.fees_b)?,
+            fees_earned_a,
+            fees_earned_b,
             fees_usd,
+            il_pct: ratio(value.checked_sub(hodl)?, hodl)?,
             net_pnl_usd,
             net_pnl_pct,
-            vs_hodl_usd,
             apy,
         })
     }
 
-    /// Gets the entry for a position.
-    pub fn get_entry(&self, position_address: &str) -> Option<&PositionEntry> {
-        self.entries.get(position_address)
-    }
-
-    /// Removes a position entry.
-    pub fn remove_entry(&mut self, position_address: &str) {
-        self.entries.remove(position_address);
-    }
-
-    /// Gets all tracked positions.
-    pub fn get_all_entries(&self) -> &HashMap<String, PositionEntry> {
-        &self.entries
+    /// Forgets a position.
+    pub fn remove(&mut self, position: &Pubkey) {
+        self.entries.remove(position);
     }
 }
 
-impl Default for PnLTracker {
-    fn default() -> Self {
-        Self::new()
+/// Value of a raw token amount.
+fn token_value(amount: u64, decimals: u8, price: Decimal) -> Option<Decimal> {
+    Decimal::try_from_i128_with_scale(i128::from(amount), u32::from(decimals))
+        .ok()?
+        .checked_mul(price)
+}
+
+/// Divides, giving zero when there is nothing to compare with.
+fn ratio(value: Decimal, total: Decimal) -> Option<Decimal> {
+    if total.is_zero() {
+        return Some(Decimal::ZERO);
     }
+    value.checked_div(total)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use clmm_lp_protocols::prelude::{OnChainPosition, WhirlpoolState};
     use rust_decimal_macros::dec;
 
+    /// A SOL/USDC position worth `amount_a` SOL and `amount_b` USDC.
+    pub(crate) fn snapshot(amount_a: u64, amount_b: u64) -> PositionSnapshot {
+        let pool = Pubkey::new_unique();
+        PositionSnapshot {
+            position: OnChainPosition {
+                address: Pubkey::new_unique(),
+                pool,
+                mint: Pubkey::new_unique(),
+                owner: None,
+                tick_lower: -64,
+                tick_upper: 64,
+                liquidity: 1_000,
+                fee_growth_inside_a: 0,
+                fee_growth_inside_b: 0,
+                fees_owed_a: 0,
+                fees_owed_b: 0,
+            },
+            pool: WhirlpoolState {
+                address: pool.to_string(),
+                token_mint_a: Pubkey::new_unique(),
+                token_mint_b: Pubkey::new_unique(),
+                tick_current: 0,
+                tick_spacing: 64,
+                sqrt_price: 1 << 64,
+                price: Decimal::ONE,
+                liquidity: 1_000,
+                fee_rate_millionths: 3_000,
+                protocol_fee_rate_bps: 0,
+                fee_growth_global_a: 0,
+                fee_growth_global_b: 0,
+            },
+            amount_a,
+            amount_b,
+            fees_a: 0,
+            fees_b: 0,
+            decimals_a: 9,
+            decimals_b: 6,
+        }
+    }
+
+    const SOL: u64 = 1_000_000_000;
+    const USDC: u64 = 1_000_000;
+
     #[test]
-    fn test_record_entry() {
+    fn pnl_starts_at_zero() {
         let mut tracker = PnLTracker::new();
+        let mut snapshot = snapshot(2 * SOL, 100 * USDC);
+        snapshot.fees_b = 7 * USDC;
 
-        tracker.record_entry(
-            "position123",
-            dec!(100),
-            dec!(1000),
-            1_000_000_000,
-            100_000_000,
-            -1000,
-            1000,
-        );
+        let pnl = tracker
+            .update(&snapshot, dec!(50), dec!(1), chrono::Utc::now())
+            .unwrap();
 
-        let entry = tracker.get_entry("position123");
-        assert!(entry.is_some());
+        assert_eq!(pnl.current_value_usd, dec!(200));
+        assert_eq!(pnl.net_pnl_usd, dec!(0));
+        assert_eq!(pnl.il_pct, dec!(0));
+        // Pending fees are shown, but they were earned before the baseline
+        assert_eq!(pnl.pending_fees_usd, dec!(7));
+        assert_eq!(pnl.fees_usd, dec!(0));
+    }
 
-        let entry = entry.unwrap();
-        assert_eq!(entry.entry_price, dec!(100));
-        assert_eq!(entry.entry_value_usd, dec!(1000));
+    #[test]
+    fn pnl_includes_price_fees_and_il() {
+        let mut tracker = PnLTracker::new();
+        let start = chrono::Utc::now();
+        let mut snapshot = snapshot(2 * SOL, 100 * USDC);
+        tracker.update(&snapshot, dec!(50), dec!(1), start).unwrap();
+
+        // SOL goes up to 60: the position sold part of it on the way
+        snapshot.amount_a = SOL;
+        snapshot.amount_b = 154 * USDC;
+        snapshot.fees_a = SOL / 10;
+        let later = start + chrono::Duration::days(10);
+        let pnl = tracker.update(&snapshot, dec!(60), dec!(1), later).unwrap();
+
+        assert_eq!(pnl.current_value_usd, dec!(214));
+        assert_eq!(pnl.hodl_value_usd, dec!(220));
+        assert_eq!(pnl.il_pct.round_dp(6), dec!(-0.027273));
+        assert_eq!(pnl.fees_usd, dec!(6));
+        assert_eq!(pnl.net_pnl_usd, dec!(20));
+        assert_eq!(pnl.net_pnl_pct, dec!(10));
+        assert_eq!(pnl.apy, dec!(365));
+    }
+
+    #[test]
+    fn collected_fees_still_count() {
+        let mut counter = FeeCounter::new(100);
+
+        assert_eq!(counter.update(150), 50);
+        assert_eq!(counter.update(0), 50);
+        assert_eq!(counter.update(30), 80);
+    }
+
+    #[test]
+    fn a_liquidity_change_restarts_the_baseline() {
+        let mut tracker = PnLTracker::new();
+        let mut snapshot = snapshot(SOL, 0);
+        let now = chrono::Utc::now();
+        tracker.update(&snapshot, dec!(50), dec!(1), now).unwrap();
+
+        // A deposit is not a profit
+        snapshot.amount_a = 3 * SOL;
+        snapshot.position.liquidity = 3_000;
+        let pnl = tracker.update(&snapshot, dec!(50), dec!(1), now).unwrap();
+
+        assert_eq!(pnl.entry_value_usd, dec!(150));
+        assert_eq!(pnl.net_pnl_usd, dec!(0));
+    }
+
+    #[test]
+    fn values_that_do_not_fit_are_not_invented() {
+        let mut tracker = PnLTracker::new();
+        let snapshot = snapshot(u64::MAX, 0);
+
+        let pnl = tracker.update(&snapshot, Decimal::MAX, dec!(1), chrono::Utc::now());
+
+        assert!(pnl.is_none());
     }
 }

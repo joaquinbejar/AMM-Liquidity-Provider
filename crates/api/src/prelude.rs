@@ -27,6 +27,9 @@ pub use crate::server::{ApiServer, ServerConfig, shutdown_signal};
 // State
 pub use crate::state::{AlertUpdate, ApiConfig, AppState, PositionUpdate, StrategyState};
 
+// Tracking
+pub use crate::tracking::TrackingConfig;
+
 // Middleware
 pub use crate::middleware::{RateLimit, RateLimiter};
 

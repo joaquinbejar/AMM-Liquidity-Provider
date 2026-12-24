@@ -3,7 +3,7 @@
 use crate::error::{ApiError, ApiResult};
 use crate::models::{
     ListPositionsResponse, MessageResponse, OpenPositionRequest, PnLResponse, PositionResponse,
-    PositionStatus, RebalanceRequest,
+    RebalanceRequest,
 };
 use crate::state::{AppState, PositionUpdate};
 use axum::{
@@ -29,35 +29,7 @@ pub async fn list_positions(
 ) -> ApiResult<Json<ListPositionsResponse>> {
     let positions = state.monitor.get_positions().await;
 
-    let responses: Vec<PositionResponse> = positions
-        .iter()
-        .map(|p| PositionResponse {
-            address: p.address.to_string(),
-            pool_address: p.pool.to_string(),
-            owner: p.on_chain.owner.map(|o| o.to_string()),
-            tick_lower: p.on_chain.tick_lower,
-            tick_upper: p.on_chain.tick_upper,
-            liquidity: p.on_chain.liquidity.to_string(),
-            in_range: p.in_range,
-            value_usd: p.pnl.current_value_usd,
-            pnl: PnLResponse {
-                unrealized_pnl_usd: p.pnl.net_pnl_usd,
-                unrealized_pnl_pct: p.pnl.net_pnl_pct,
-                fees_earned_a: p.pnl.fees_earned_a,
-                fees_earned_b: p.pnl.fees_earned_b,
-                fees_earned_usd: p.pnl.fees_usd,
-                il_pct: p.pnl.il_pct,
-                net_pnl_usd: p.pnl.net_pnl_usd,
-                net_pnl_pct: p.pnl.net_pnl_pct,
-            },
-            status: if p.in_range {
-                PositionStatus::Active
-            } else {
-                PositionStatus::OutOfRange
-            },
-            created_at: None,
-        })
-        .collect();
+    let responses: Vec<PositionResponse> = positions.iter().map(PositionResponse::from).collect();
 
     Ok(Json(ListPositionsResponse {
         total: responses.len(),
@@ -91,34 +63,7 @@ pub async fn get_position(
         .find(|p| p.address == pubkey)
         .ok_or_else(|| ApiError::not_found("Position not found"))?;
 
-    let response = PositionResponse {
-        address: position.address.to_string(),
-        pool_address: position.pool.to_string(),
-        owner: position.on_chain.owner.map(|o| o.to_string()),
-        tick_lower: position.on_chain.tick_lower,
-        tick_upper: position.on_chain.tick_upper,
-        liquidity: position.on_chain.liquidity.to_string(),
-        in_range: position.in_range,
-        value_usd: position.pnl.current_value_usd,
-        pnl: PnLResponse {
-            unrealized_pnl_usd: position.pnl.net_pnl_usd,
-            unrealized_pnl_pct: position.pnl.net_pnl_pct,
-            fees_earned_a: position.pnl.fees_earned_a,
-            fees_earned_b: position.pnl.fees_earned_b,
-            fees_earned_usd: position.pnl.fees_usd,
-            il_pct: position.pnl.il_pct,
-            net_pnl_usd: position.pnl.net_pnl_usd,
-            net_pnl_pct: position.pnl.net_pnl_pct,
-        },
-        status: if position.in_range {
-            PositionStatus::Active
-        } else {
-            PositionStatus::OutOfRange
-        },
-        created_at: None,
-    };
-
-    Ok(Json(response))
+    Ok(Json(PositionResponse::from(position)))
 }
 
 /// Open a new position.
@@ -271,15 +216,15 @@ pub async fn collect_fees(
             position_address: address.clone(),
             timestamp: chrono::Utc::now(),
             data: serde_json::json!({
-                "fees_a": position.pnl.fees_earned_a,
-                "fees_b": position.pnl.fees_earned_b,
+                "fees_a": position.pnl.pending_fees_a,
+                "fees_b": position.pnl.pending_fees_b,
                 "dry_run": true
             }),
         });
 
         return Ok(Json(MessageResponse::new(format!(
             "[DRY-RUN] Would collect fees from position {}: {} token A, {} token B",
-            address, position.pnl.fees_earned_a, position.pnl.fees_earned_b
+            address, position.pnl.pending_fees_a, position.pnl.pending_fees_b
         ))));
     }
 
@@ -385,7 +330,8 @@ pub async fn rebalance_position(
     ),
     responses(
         (status = 200, description = "Position PnL", body = PnLResponse),
-        (status = 404, description = "Position not found")
+        (status = 404, description = "Position not found"),
+        (status = 503, description = "Position has no prices yet")
     )
 )]
 pub async fn get_position_pnl(
@@ -401,16 +347,7 @@ pub async fn get_position_pnl(
         .find(|p| p.address == pubkey)
         .ok_or_else(|| ApiError::not_found("Position not found"))?;
 
-    let response = PnLResponse {
-        unrealized_pnl_usd: position.pnl.net_pnl_usd,
-        unrealized_pnl_pct: position.pnl.net_pnl_pct,
-        fees_earned_a: position.pnl.fees_earned_a,
-        fees_earned_b: position.pnl.fees_earned_b,
-        fees_earned_usd: position.pnl.fees_usd,
-        il_pct: position.pnl.il_pct,
-        net_pnl_usd: position.pnl.net_pnl_usd,
-        net_pnl_pct: position.pnl.net_pnl_pct,
-    };
-
-    Ok(Json(response))
+    PnLResponse::from_pnl(&position.pnl)
+        .map(Json)
+        .ok_or_else(|| ApiError::ServiceUnavailable("Position has no prices yet".to_string()))
 }

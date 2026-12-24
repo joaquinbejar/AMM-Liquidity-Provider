@@ -146,12 +146,18 @@ impl Alert {
     /// Formats the alert for display.
     #[must_use]
     pub fn format(&self) -> String {
+        let position = self
+            .position
+            .as_ref()
+            .map(|p| format!(" (position {p})"))
+            .unwrap_or_default();
         format!(
-            "{} [{}] {}: {}",
+            "{} [{} UTC] {}: {}{}",
             self.level.emoji(),
             self.timestamp.format("%Y-%m-%d %H:%M:%S"),
             self.alert_type.name(),
-            self.message
+            self.message,
+            position
         )
     }
 }
