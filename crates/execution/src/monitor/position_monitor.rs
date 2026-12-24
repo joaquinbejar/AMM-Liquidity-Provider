@@ -1,6 +1,6 @@
 //! Position monitor for real-time tracking.
 
-use super::{PnLTracker, PositionPnL};
+use super::{PnLBaseline, PnLTracker, PositionPnL};
 use crate::alerts::{Alert, MultiNotifier, Notifier, RuleContext, RulesEngine};
 use crate::emergency::CircuitBreaker;
 use anyhow::Context;
@@ -10,6 +10,7 @@ use rust_decimal::Decimal;
 use solana_sdk::pubkey::Pubkey;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::{MissedTickBehavior, interval};
@@ -50,6 +51,17 @@ impl Default for MonitorConfig {
 pub trait PriceSource: Send + Sync {
     /// Gets the USD price of each mint. Mints without a price are missing.
     async fn usd_prices(&self, mints: &[Pubkey]) -> anyhow::Result<HashMap<Pubkey, Decimal>>;
+}
+
+/// Keeps the PnL baselines between restarts, and shares them between replicas.
+#[async_trait]
+pub trait BaselineStore: Send + Sync {
+    /// Loads every baseline.
+    async fn load(&self) -> anyhow::Result<HashMap<Pubkey, PnLBaseline>>;
+    /// Saves the baseline of a position.
+    async fn save(&self, position: &Pubkey, baseline: &PnLBaseline) -> anyhow::Result<()>;
+    /// Forgets a position.
+    async fn remove(&self, position: &Pubkey) -> anyhow::Result<()>;
 }
 
 /// Something that happened to a monitored position.
@@ -94,6 +106,11 @@ pub struct PositionMonitor {
     prices: Option<Arc<dyn PriceSource>>,
     /// PnL baselines.
     pnl_tracker: Mutex<PnLTracker>,
+    /// Where the baselines are kept. Without it, they last until the restart.
+    baselines: Option<Arc<dyn BaselineStore>>,
+    /// Whether this process saves baselines and sends alerts. Only one replica
+    /// must do it, but all of them can show positions.
+    leader: Arc<AtomicBool>,
     /// Alert rules.
     rules: Mutex<RulesEngine>,
     /// Alert channels.
@@ -113,6 +130,8 @@ impl PositionMonitor {
             wallets: Vec::new(),
             prices: None,
             pnl_tracker: Mutex::new(PnLTracker::new()),
+            baselines: None,
+            leader: Arc::new(AtomicBool::new(true)),
             rules: Mutex::new(RulesEngine::from_config(&config)),
             notifiers: MultiNotifier::new(),
             on_event: None,
@@ -131,6 +150,20 @@ impl PositionMonitor {
     #[must_use]
     pub fn with_prices(mut self, prices: Arc<dyn PriceSource>) -> Self {
         self.prices = Some(prices);
+        self
+    }
+
+    /// Keeps the PnL baselines in a store.
+    #[must_use]
+    pub fn with_baselines(mut self, store: Arc<dyn BaselineStore>) -> Self {
+        self.baselines = Some(store);
+        self
+    }
+
+    /// Saves baselines and sends alerts only while the flag is set.
+    #[must_use]
+    pub fn with_leader_flag(mut self, leader: Arc<AtomicBool>) -> Self {
+        self.leader = leader;
         self
     }
 
@@ -186,6 +219,12 @@ impl PositionMonitor {
         self.positions.write().await.remove(position_address);
         self.pnl_tracker.lock().await.remove(position_address);
         self.rules.lock().await.forget(position_address);
+        if let Some(store) = &self.baselines
+            && self.is_leader()
+            && let Err(e) = store.remove(position_address).await
+        {
+            warn!(position = %position_address, error = %e, "Failed to forget the baseline");
+        }
 
         info!(
             position = %position_address,
@@ -275,6 +314,24 @@ impl PositionMonitor {
             }
         }
 
+        // Without the saved baselines, valuing would start new ones and lose the
+        // PnL: it is better to keep the last values for now
+        let saved = match &self.baselines {
+            Some(store) => match store.load().await {
+                Ok(saved) => saved,
+                Err(e) => {
+                    warn!(error = %e, "Failed to load the PnL baselines");
+                    errors.push(format!("baselines: {e:#}"));
+                    for snapshot in snapshots {
+                        self.apply(snapshot, &HashMap::new()).await;
+                    }
+                    anyhow::bail!(errors.join("; "));
+                }
+            },
+            None => HashMap::new(),
+        };
+        self.pnl_tracker.lock().await.restore(saved.clone());
+
         let prices = match self.fetch_prices(&snapshots).await {
             Ok(prices) => prices,
             Err(e) => {
@@ -285,13 +342,38 @@ impl PositionMonitor {
         };
 
         for snapshot in snapshots {
+            let address = snapshot.position.address;
             self.apply(snapshot, &prices).await;
+            if let Err(e) = self.save_baseline(&address, saved.get(&address)).await {
+                warn!(position = %address, error = %e, "Failed to save the baseline");
+                errors.push(format!("baseline {address}: {e:#}"));
+            }
         }
 
         if !errors.is_empty() {
             anyhow::bail!(errors.join("; "));
         }
         Ok(())
+    }
+
+    /// Saves the baseline of a position if it is not the saved one.
+    async fn save_baseline(
+        &self,
+        position: &Pubkey,
+        saved: Option<&PnLBaseline>,
+    ) -> anyhow::Result<()> {
+        let Some(store) = self.baselines.as_ref().filter(|_| self.is_leader()) else {
+            return Ok(());
+        };
+        let current = self.pnl_tracker.lock().await.baseline(position).cloned();
+        match current {
+            Some(current) if saved != Some(&current) => store.save(position, &current).await,
+            _ => Ok(()),
+        }
+    }
+
+    fn is_leader(&self) -> bool {
+        self.leader.load(Ordering::Relaxed)
     }
 
     /// Gets the prices of every token in the snapshots.
@@ -364,7 +446,9 @@ impl PositionMonitor {
 
         let alerts = self.rules.lock().await.evaluate(&context);
         for alert in alerts {
-            self.notifiers.notify_all(&alert).await;
+            if self.is_leader() {
+                self.notifiers.notify_all(&alert).await;
+            }
             self.emit(MonitorEvent::Alert(Box::new(alert)));
         }
     }
@@ -521,6 +605,47 @@ mod tests {
         monitor.apply(snapshot, &HashMap::new()).await;
         let stale = monitor.get_position(&address).await.unwrap().pnl;
         assert_eq!(stale.valued_at, valued.valued_at);
+    }
+
+    #[derive(Default)]
+    struct MemoryBaselines(StdMutex<HashMap<Pubkey, PnLBaseline>>);
+
+    #[async_trait]
+    impl BaselineStore for MemoryBaselines {
+        async fn load(&self) -> anyhow::Result<HashMap<Pubkey, PnLBaseline>> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        async fn save(&self, position: &Pubkey, baseline: &PnLBaseline) -> anyhow::Result<()> {
+            self.0.lock().unwrap().insert(*position, baseline.clone());
+            Ok(())
+        }
+        async fn remove(&self, position: &Pubkey) -> anyhow::Result<()> {
+            self.0.lock().unwrap().remove(position);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_leader_saves_baselines() {
+        let store = Arc::new(MemoryBaselines::default());
+        let leader = Arc::new(AtomicBool::new(false));
+        let monitor = monitor()
+            .0
+            .with_baselines(store.clone())
+            .with_leader_flag(leader.clone());
+        let snapshot = snapshot(1_000_000_000, 0);
+        let address = snapshot.position.address;
+        monitor.apply(snapshot.clone(), &prices(&snapshot)).await;
+
+        monitor.save_baseline(&address, None).await.unwrap();
+        assert!(store.load().await.unwrap().is_empty());
+
+        leader.store(true, Ordering::Relaxed);
+        monitor.save_baseline(&address, None).await.unwrap();
+        assert!(store.load().await.unwrap().contains_key(&address));
+
+        monitor.remove_position(&address).await;
+        assert!(store.load().await.unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

@@ -102,7 +102,7 @@ pub async fn open_position(
     let pool_state = pool_reader
         .get_pool_state(&request.pool_address)
         .await
-        .map_err(|e| ApiError::not_found(format!("Pool not found: {}", e)))?;
+        .map_err(ApiError::from_chain)?;
 
     // Validate tick spacing
     let tick_spacing = pool_state.tick_spacing as i32;
@@ -281,7 +281,7 @@ pub async fn rebalance_position(
     let pool_state = pool_reader
         .get_pool_state(&position.pool.to_string())
         .await
-        .map_err(|e| ApiError::Internal(format!("Failed to fetch pool state: {}", e)))?;
+        .map_err(ApiError::from_chain)?;
 
     // Validate tick spacing
     let tick_spacing = pool_state.tick_spacing as i32;

@@ -5,7 +5,7 @@
 [![Build Status](https://img.shields.io/github/actions/workflow/status/joaquinbejar/CLMM-Liquidity-Provider/build.yml)](https://github.com/joaquinbejar/CLMM-Liquidity-Provider/actions)
 [![Coverage](https://img.shields.io/codecov/c/github/joaquinbejar/CLMM-Liquidity-Provider)](https://codecov.io/gh/joaquinbejar/CLMM-Liquidity-Provider)
 [![Rust Version](https://img.shields.io/badge/rust-1.90%2B-orange.svg)](https://www.rust-lang.org/)
-[![Docker](https://img.shields.io/badge/docker-ready-blue.svg)](https://github.com/joaquinbejar/CLMM-Liquidity-Provider/pkgs/container/clmm-liquidity-provider)
+[![Docker](https://img.shields.io/badge/docker-ready-blue.svg)](https://github.com/joaquinbejar/CLMM-Liquidity-Provider/pkgs/container/clmm-liquidity-provider%2Fapi)
 
 ### Crates
 
@@ -155,16 +155,16 @@ The project is being built in incremental phases. **Current version: 0.3.0**
 | 0 | Foundation | ✅ Complete |  |
 | 1 | Core Domain Models | ✅ Complete |  |
 | 2 | Simulation Engine | ✅ Complete | Assumes the current pool liquidity: there is no public history |
-| 3 | Data Integration | 🚧 Partial | Birdeye and Jupiter sources under review |
+| 3 | Data Integration | ✅ Complete | Jupiter only has current prices, not history |
 | 4 | Optimization Engine | ✅ Complete |  |
-| 5 | CLI & Reporting | 🚧 Partial | Commands work, reports under review |
-| 6 | Database & Persistence | 🚧 Partial | API state is only in memory |
+| 5 | CLI & Reporting | ✅ Complete |  |
+| 6 | Database & Persistence | ✅ Complete | Strategies and PnL start, in PostgreSQL |
 | 7 | Blockchain Integration | 🚧 Partial | Reads work, writes are pending |
-| 8 | Live Monitoring | 🚧 Partial | Works, but the PnL start is lost on restart |
+| 8 | Live Monitoring | ✅ Complete | Without a database, the PnL start is lost on restart |
 | 9 | Transaction Execution | ❌ Not implemented | Returns an explicit error |
 | 10 | Strategy Automation | 🚧 Partial | Decisions only, dry run |
-| 11 | REST API | 🚧 Partial | Auth, roles and rate limiting ready |
-| 12 | Web Dashboard | 🚧 Partial | Depends on the API |
+| 11 | REST API | 🚧 Partial | Everything except changing positions |
+| 12 | Web Dashboard | 🚧 Partial | Everything except changing positions |
 | 13 | Production Hardening | 🚧 Partial | In progress |
 | 14 | Advanced Features | � Planned |  |
 
@@ -288,7 +288,7 @@ RUST_LOG=info API_PORT=8080 cargo run --bin clmm-lp-api
 The API will be available at:
 - **REST API**: `http://localhost:8080/api/v1`
 - **Swagger UI**: `http://localhost:8080/docs`
-- **WebSocket**: `ws://localhost:8080/ws`
+- **WebSocket**: `ws://localhost:8080/api/v1/ws/positions` and `/api/v1/ws/alerts`
 
 ### Running the Web Dashboard
 
@@ -310,8 +310,9 @@ The dashboard will be available at `http://localhost:3000`.
 ### CLI Usage
 
 ```bash
-# Analyze a trading pair
-clmm-lp-cli analyze --symbol-a SOL --days 30
+# Price, volume and volatility of an Orca pool
+clmm-lp-cli analyze --pool <POOL_ADDRESS> --days 30
+clmm-lp-cli market-data --pool <POOL_ADDRESS> --hours 24
 
 # Backtest a strategy over the last 30 days of an Orca pool
 clmm-lp-cli backtest --pool <POOL_ADDRESS> \
@@ -347,10 +348,12 @@ CLMM-Liquidity-Provider/
 │   │   ├── handlers/       # Request handlers
 │   │   ├── models.rs       # API request/response models
 │   │   ├── auth.rs         # JWT & API key authentication
+│   │   ├── store.rs        # Strategies, in PostgreSQL or in memory
+│   │   ├── supervisor.rs   # Runs the strategies in only one replica
 │   │   ├── openapi.rs      # Swagger/OpenAPI documentation
 │   │   └── websocket.rs    # WebSocket handlers
 │   ├── cli/                # CLI application
-│   │   ├── commands/       # backtest, optimize, data
+│   │   ├── commands/       # market-data, analyze, backtest, optimize
 │   │   └── output/         # Reports and their formats
 │   ├── data/               # Data layer
 │   │   ├── providers/      # GeckoTerminal, Birdeye, Jupiter API clients
@@ -396,11 +399,7 @@ CLMM-Liquidity-Provider/
 │   └── monitoring/         # Prometheus, Grafana, AlertManager
 ├── tests/
 │   └── load/k6/            # Load testing scripts
-└── doc/                    # Documentation
-    ├── steps.md            # Implementation roadmap
-    ├── resume.md           # Project overview
-    ├── PROGRESS.md         # Development progress tracker
-    └── BACKUP_DISASTER_RECOVERY.md  # DR procedures
+└── doc/images/             # Logo
 ```
 
 ## 🧪 Testing Strategy
@@ -439,7 +438,7 @@ SOLANA_RPC_URL=https://api.mainnet-beta.solana.com
 # Optional, comma-separated and of the same network
 SOLANA_RPC_BACKUP_URLS=
 
-# Database (optional)
+# Database. Without it, strategies are lost on restart
 DATABASE_URL=postgres://user:pass@localhost:5432/clmm_lp
 
 # API Configuration
@@ -450,9 +449,6 @@ API_PORT=8080
 API_KEYS=<key>:execute
 DRY_RUN=true
 
-# Data Providers
-BIRDEYE_API_KEY=your-birdeye-api-key
-
 # Wallet tracking (addresses only, never private keys)
 TRACKED_WALLETS=
 
@@ -462,21 +458,30 @@ RUST_LOG=info,clmm_lp=debug
 
 ### Strategy Configuration
 
-Strategies can be configured via JSON files:
+Create a strategy in the dashboard, or with `POST /api/v1/strategies`:
 
 ```json
 {
   "name": "SOL-USDC Rebalancer",
   "strategy_type": "threshold",
-  "pool_address": "HJPjoWUrhoZzkNfRpHuieeFk9WcZWjwy6PBjZ81ngndJ",
+  "pool_address": "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE",
   "parameters": {
-    "rebalance_threshold_pct": 5.0,
-    "max_il_pct": 2.0,
-    "min_rebalance_interval_hours": 4,
-    "range_width_pct": 10.0
-  }
+    "range_width_pct": "10",
+    "rebalance_threshold_pct": "4",
+    "max_il_pct": "8",
+    "min_rebalance_interval_hours": 4
+  },
+  "auto_execute": false,
+  "dry_run": true
 }
 ```
+
+- **Types**: `static_range`, `periodic`, `threshold` and `il_limit`, the same ones of the simulations
+- **`range_width_pct`**: total width of the new ranges. 10 is 5% to each side of the price
+- **`max_il_pct`**: closes the position with more impermanent loss than this
+- **`auto_execute`**: without it, decisions are only logged
+
+A strategy manages every tracked position of its pool, and only one can run in each pool.
 
 ---
 
@@ -500,7 +505,9 @@ Strategies can be configured via JSON files:
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/v1/health` | Health check |
-| GET | `/api/v1/metrics` | System metrics |
+| GET | `/api/v1/health/live` | The server is running |
+| GET | `/api/v1/health/ready` | 503 without the RPC or the database |
+| GET | `/api/v1/metrics` | Metrics for Prometheus |
 
 ### Positions
 
@@ -524,21 +531,23 @@ Strategies can be configured via JSON files:
 | DELETE | `/api/v1/strategies/:id` | Delete strategy |
 | POST | `/api/v1/strategies/:id/start` | Start strategy |
 | POST | `/api/v1/strategies/:id/stop` | Stop strategy |
+| GET | `/api/v1/strategies/:id/performance` | PnL of its positions |
 
 ### Pools
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/api/v1/pools` | List available pools |
+| GET | `/api/v1/pools` | Orca pools with the most volume |
 | GET | `/api/v1/pools/:address` | Get pool details |
 | GET | `/api/v1/pools/:address/state` | Get current pool state |
+| GET | `/api/v1/pools/:address/history` | Hourly price and volume |
 
 ### Analytics
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/v1/analytics/portfolio` | Portfolio analytics |
-| POST | `/api/v1/analytics/simulate` | Run simulation |
+| POST | `/api/v1/analytics/simulate` | Simulate a position with the real history of a pool |
 
 ---
 
@@ -556,19 +565,17 @@ cd Docker
 cp .env.example .env
 
 # Start all services
-docker-compose up -d
+docker compose up -d
 
 # View logs
-docker-compose logs -f
+docker compose logs -f
 ```
 
 ### Available Services
 
 | Service | Port | Description |
 |---------|------|-------------|
-| API | 8080 | REST API server |
-| Web | 80 | Web dashboard (Nginx) |
-| PostgreSQL | 5432 | Database |
+| Web | 3000 | Web dashboard, and proxy of the API |
 | Prometheus | 9090 | Metrics collection |
 | Grafana | 3001 | Monitoring dashboards |
 | AlertManager | 9093 | Alert routing |
@@ -602,11 +609,14 @@ Start the monitoring infrastructure:
 
 ```bash
 cd Docker/monitoring
-docker-compose -f docker-compose.monitoring.yml up -d
+printf '%s' '<key>' > prometheus/api_key
+docker compose --env-file ../.env -f docker-compose.monitoring.yml up -d
 ```
 
+See [Docker/README.md](Docker/README.md) for the details.
+
 Access dashboards:
-- **Grafana**: http://localhost:3001 (admin/admin)
+- **Grafana**: http://localhost:3001
 - **Prometheus**: http://localhost:9090
 - **AlertManager**: http://localhost:9093
 
@@ -617,24 +627,14 @@ Access dashboards:
 Load tests are implemented using [k6](https://k6.io/):
 
 ```bash
-# Install k6
-brew install k6  # macOS
+# The API needs a high limit: k6 is a single client
+API_KEYS=<key> API_RATE_LIMIT_RPM=1000000 cargo run --release --bin clmm-lp-api
 
-# Run smoke test
-k6 run --vus 1 --duration 30s tests/load/k6/api-load-test.js
-
-# Run full load test
-k6 run tests/load/k6/api-load-test.js
-
-# With custom API URL
-k6 run -e API_BASE_URL=http://api.example.com tests/load/k6/api-load-test.js
+k6 run -e API_KEY=<key> tests/load/k6/api-load-test.js
+k6 run -e API_KEY=<key> -e SCENARIO=load tests/load/k6/api-load-test.js
 ```
 
-Test scenarios include:
-- **Smoke**: Verify system works (1 VU, 30s)
-- **Load**: Normal load (20-50 VUs, 9m)
-- **Stress**: Find breaking point (100-200 VUs, 16m)
-- **Spike**: Sudden traffic spike (0-100 VUs)
+See [tests/load/k6/README.md](tests/load/k6/README.md) for the scenarios and their thresholds.
 
 ---
 

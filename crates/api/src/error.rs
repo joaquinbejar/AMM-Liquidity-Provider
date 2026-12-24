@@ -5,8 +5,10 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use clmm_lp_protocols::prelude::{AccountError, AccountNotFound};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tracing::warn;
 use utoipa::ToSchema;
 
 /// API error type.
@@ -73,6 +75,20 @@ impl ApiError {
     /// Creates an internal error.
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::Internal(msg.into())
+    }
+
+    /// Converts an error of reading an account. Only an answer of the chain is a
+    /// "not found": a failed request says nothing about the account.
+    pub fn from_chain(error: anyhow::Error) -> Self {
+        let not_found = error
+            .chain()
+            .find(|cause| cause.is::<AccountNotFound>() || cause.is::<AccountError>());
+        if let Some(cause) = not_found {
+            return Self::NotFound(cause.to_string());
+        }
+        // The details can include the URL of the RPC, with its key
+        warn!(error = %format!("{error:#}"), "Cannot read from the network");
+        Self::ServiceUnavailable("The data source is not available".to_string())
     }
 
     /// Gets the error code.

@@ -1,48 +1,42 @@
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import { useParams, Link } from 'react-router'
 import { ArrowLeft, RefreshCw, X, DollarSign } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
+import { ConfirmButton } from '@/components/ui/confirm-button'
+import { RebalanceForm } from '@/components/PositionForms'
+import { QueryMessage } from '@/components/QueryMessage'
+import { useAction } from '@/hooks/use-action'
 import { getPosition, closePosition, collectFees } from '@/lib/api'
 import { formatUSD, formatPercent, shortenAddress, formatDate } from '@/lib/utils'
 
 export default function PositionDetail() {
-  const { address } = useParams<{ address: string }>()
-  const queryClient = useQueryClient()
+  const { address = '' } = useParams<{ address: string }>()
+  const [rebalancing, setRebalancing] = useState(false)
 
-  const { data: position, isLoading } = useQuery({
+  const { data: position, error } = useQuery({
     queryKey: ['position', address],
-    queryFn: () => getPosition(address!),
-    enabled: !!address,
+    queryFn: () => getPosition(address),
     refetchInterval: 30000,
   })
 
-  const closeMutation = useMutation({
-    mutationFn: () => closePosition(address!),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['positions'] }),
-  })
-
-  const collectMutation = useMutation({
-    mutationFn: () => collectFees(address!),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['position', address] }),
-  })
-
-  if (isLoading) {
-    return <div className="text-center py-8">Loading...</div>
-  }
+  const refresh = ['position', 'positions', 'portfolio-analytics']
+  const close = useAction(closePosition, { refresh })
+  const collect = useAction(collectFees, { refresh })
 
   if (!position) {
-    return <div className="text-center py-8">Position not found</div>
+    return <QueryMessage error={error} notFound="Position not found" />
   }
 
   return (
     <div className="space-y-6">
       <div className="flex items-center gap-4">
-        <Link to="/positions">
-          <Button variant="ghost" size="icon">
+        <Button variant="ghost" size="icon" asChild>
+          <Link to="/positions" aria-label="Back to positions">
             <ArrowLeft className="h-4 w-4" />
-          </Button>
-        </Link>
+          </Link>
+        </Button>
         <h1 className="text-3xl font-bold">Position Details</h1>
       </div>
 
@@ -58,7 +52,9 @@ export default function PositionDetail() {
             </div>
             <div className="flex justify-between">
               <span className="text-muted-foreground">Pool</span>
-              <span className="font-mono">{shortenAddress(position.pool_address, 8)}</span>
+              <Link to={`/pools/${position.pool_address}`} className="font-mono hover:text-primary">
+                {shortenAddress(position.pool_address, 8)}
+              </Link>
             </div>
             <div className="flex justify-between">
               <span className="text-muted-foreground">Tick Range</span>
@@ -116,8 +112,8 @@ export default function PositionDetail() {
                   <span className="text-yellow-500">{formatPercent(position.pnl.il_pct)}</span>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  PnL, earned fees and IL count since {formatDate(position.pnl.tracked_since)}, when
-                  tracking started or the liquidity last changed. Prices from {formatDate(position.pnl.valued_at)}.
+                  PnL, earned fees and IL count since {formatDate(position.pnl.tracked_since ?? '')}, when
+                  tracking started or the liquidity last changed. Prices from {formatDate(position.pnl.valued_at ?? '')}.
                 </p>
               </>
             )}
@@ -129,23 +125,31 @@ export default function PositionDetail() {
         <CardHeader>
           <CardTitle>Actions</CardTitle>
         </CardHeader>
-        <CardContent className="flex gap-4">
-          <Button onClick={() => collectMutation.mutate()} disabled={collectMutation.isPending}>
+        <CardContent className="flex flex-wrap gap-4">
+          <ConfirmButton
+            question="Collect the pending fees?"
+            onConfirm={() => collect.mutate(address)}
+            disabled={collect.isPending}
+          >
             <DollarSign className="h-4 w-4 mr-2" />
-            {collectMutation.isPending ? 'Collecting...' : 'Collect Fees'}
-          </Button>
-          <Button variant="outline">
+            {collect.isPending ? 'Collecting...' : 'Collect Fees'}
+          </ConfirmButton>
+          <Button variant="outline" onClick={() => setRebalancing(true)} disabled={rebalancing}>
             <RefreshCw className="h-4 w-4 mr-2" />
             Rebalance
           </Button>
-          <Button 
-            variant="destructive" 
-            onClick={() => closeMutation.mutate()}
-            disabled={closeMutation.isPending}
+          <ConfirmButton
+            variant="destructive"
+            question="Withdraw everything and close the position?"
+            onConfirm={() => close.mutate(address)}
+            disabled={close.isPending}
           >
             <X className="h-4 w-4 mr-2" />
-            {closeMutation.isPending ? 'Closing...' : 'Close Position'}
-          </Button>
+            {close.isPending ? 'Closing...' : 'Close Position'}
+          </ConfirmButton>
+          {rebalancing && (
+            <RebalanceForm position={position} onDone={() => setRebalancing(false)} />
+          )}
         </CardContent>
       </Card>
     </div>

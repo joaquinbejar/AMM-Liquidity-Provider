@@ -25,7 +25,8 @@ use std::path::PathBuf;
 ///
 /// The timestamp should be Unix timestamp in seconds.
 /// Prices should be decimal values.
-/// Volume is optional and defaults to 0 if not present.
+/// Volume is in units of token A, as written by [`write_candles_to_csv`]. It is
+/// optional and defaults to 0 if not present.
 pub struct CsvProvider {
     /// Base directory for CSV files.
     base_path: PathBuf,
@@ -124,15 +125,8 @@ impl MarketDataProvider for CsvProvider {
             let low_dec = Decimal::from_f64(low).unwrap_or(Decimal::ZERO);
             let close_dec = Decimal::from_f64(close).unwrap_or(Decimal::ZERO);
 
-            // Calculate volume in token terms
-            let vol_dec = Decimal::from_f64(volume).unwrap_or(Decimal::ZERO);
-            let vol_token = if close_dec.is_zero() {
-                Decimal::ZERO
-            } else {
-                vol_dec / close_dec
-            };
-
-            let vol_amount = Amount::from_decimal(vol_token, token_a.decimals)
+            let volume = Decimal::from_f64(volume).unwrap_or(Decimal::ZERO);
+            let vol_amount = Amount::from_decimal(volume, token_a.decimals)
                 .with_context(|| format!("Invalid volume in line {line_num}"))?;
 
             candles.push(PriceCandle {
@@ -269,6 +263,31 @@ mod tests {
             .unwrap();
 
         assert_eq!(candles.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn written_candles_are_read_back() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("SOL_USDC.csv");
+        std::fs::write(
+            &path,
+            "timestamp,open,high,low,close,volume\n60,50,52,49,51,12.5\n",
+        )
+        .unwrap();
+        let provider = CsvProvider::new(dir.path().to_path_buf());
+        let (token_a, token_b) = (create_test_token("SOL"), create_test_token("USDC"));
+
+        for _ in 0..2 {
+            let candles = provider
+                .get_price_history(&token_a, &token_b, 0, u64::MAX, 60)
+                .await
+                .unwrap();
+            assert_eq!(
+                candles[0].volume_token_a.to_decimal(),
+                Some(Decimal::new(125, 1))
+            );
+            write_candles_to_csv(&candles, &path).unwrap();
+        }
     }
 
     #[test]

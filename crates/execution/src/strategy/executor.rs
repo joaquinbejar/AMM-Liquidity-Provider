@@ -2,7 +2,7 @@
 
 use super::{
     Decision, DecisionConfig, DecisionContext, DecisionEngine, RebalanceConfig, RebalanceExecutor,
-    RebalanceParams,
+    RebalanceParams, RebalanceRule,
 };
 use crate::emergency::CircuitBreaker;
 use crate::error::ExecutionError;
@@ -13,9 +13,11 @@ use crate::wallet::Wallet;
 use anyhow::Context;
 use clmm_lp_protocols::prelude::*;
 use rust_decimal::Decimal;
+use solana_sdk::pubkey::Pubkey;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::interval;
+use tokio::sync::watch;
+use tokio::time::{MissedTickBehavior, interval};
 use tracing::{debug, error, info, warn};
 
 /// Configuration for strategy execution.
@@ -64,8 +66,10 @@ pub struct StrategyExecutor {
     wallet: Option<Arc<Wallet>>,
     /// Configuration.
     config: ExecutorConfig,
-    /// Running flag.
-    running: std::sync::atomic::AtomicBool,
+    /// Pool whose positions are managed. Without it, all of them.
+    pool: Option<Pubkey>,
+    /// Set to stop the loop.
+    stopped: watch::Sender<bool>,
     /// Pool reader for fetching state.
     pool_reader: WhirlpoolReader,
 }
@@ -76,9 +80,9 @@ impl StrategyExecutor {
         provider: Arc<RpcProvider>,
         monitor: Arc<PositionMonitor>,
         tx_manager: Arc<TransactionManager>,
+        lifecycle: Arc<LifecycleTracker>,
         config: ExecutorConfig,
     ) -> Self {
-        let lifecycle = Arc::new(LifecycleTracker::new());
         let circuit_breaker = Arc::new(CircuitBreaker::default());
         let pool_reader = WhirlpoolReader::new(provider.clone());
 
@@ -99,7 +103,8 @@ impl StrategyExecutor {
             lifecycle,
             wallet: None,
             config,
-            running: std::sync::atomic::AtomicBool::new(false),
+            pool: None,
+            stopped: watch::Sender::new(false),
             pool_reader,
         }
     }
@@ -108,6 +113,11 @@ impl StrategyExecutor {
     pub fn set_wallet(&mut self, wallet: Arc<Wallet>) {
         self.wallet = Some(wallet.clone());
         self.rebalance_executor.set_wallet(wallet);
+    }
+
+    /// Manages only the positions of this pool.
+    pub fn set_pool(&mut self, pool: Pubkey) {
+        self.pool = Some(pool);
     }
 
     /// Sets the decision engine configuration.
@@ -131,13 +141,13 @@ impl StrategyExecutor {
         &self.lifecycle
     }
 
-    /// Starts the strategy execution loop.
+    /// Runs the strategy execution loop until [`Self::stop`] is called.
     pub async fn start(&self) {
-        self.running
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut stopped = self.stopped.subscribe();
 
-        let eval_interval = Duration::from_secs(self.config.eval_interval_secs);
-        let mut ticker = interval(eval_interval);
+        // An interval of zero panics
+        let mut ticker = interval(Duration::from_secs(self.config.eval_interval_secs.max(1)));
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         info!(
             interval_secs = self.config.eval_interval_secs,
@@ -146,8 +156,12 @@ impl StrategyExecutor {
             "Starting strategy executor"
         );
 
-        while self.running.load(std::sync::atomic::Ordering::SeqCst) {
-            ticker.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                _ = stopped.wait_for(|stopped| *stopped) => break,
+                _ = ticker.tick() => {}
+            }
 
             // Check circuit breaker
             if !self.circuit_breaker.is_allowed().await {
@@ -166,15 +180,15 @@ impl StrategyExecutor {
         info!("Strategy executor stopped");
     }
 
-    /// Stops the strategy execution loop.
+    /// Stops the loop for good. An action in progress is not interrupted.
     pub fn stop(&self) {
-        self.running
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.stopped.send_replace(true);
     }
 
-    /// Evaluates all monitored positions.
+    /// Evaluates the monitored positions of the pool.
     async fn evaluate_all(&self) -> anyhow::Result<()> {
-        let positions = self.monitor.get_positions().await;
+        let mut positions = self.monitor.get_positions().await;
+        positions.retain(|p| self.pool.is_none_or(|pool| p.pool == pool));
 
         debug!(count = positions.len(), "Evaluating positions");
 
@@ -182,6 +196,9 @@ impl StrategyExecutor {
         let mut failed = 0usize;
 
         for position in positions {
+            if *self.stopped.borrow() {
+                break;
+            }
             if let Err(e) = self.evaluate_position(&position).await {
                 warn!(
                     position = %position.address,
@@ -242,7 +259,7 @@ impl StrategyExecutor {
     }
 
     /// Calculates hours since last rebalance.
-    async fn calculate_hours_since_rebalance(&self, position: &solana_sdk::pubkey::Pubkey) -> u64 {
+    async fn calculate_hours_since_rebalance(&self, position: &Pubkey) -> u64 {
         let events = self.lifecycle.get_events(position).await;
 
         // Find the last rebalance event
@@ -292,10 +309,13 @@ impl StrategyExecutor {
                     new_tick_lower: *new_tick_lower,
                     new_tick_upper: *new_tick_upper,
                     current_liquidity: position.on_chain.liquidity,
-                    reason: if !position.in_range {
-                        RebalanceReason::RangeExit
-                    } else {
-                        RebalanceReason::ILThreshold
+                    reason: match self.decision_engine.config().rule {
+                        _ if !position.in_range => RebalanceReason::RangeExit,
+                        RebalanceRule::Periodic => RebalanceReason::Periodic,
+                        RebalanceRule::ILLimit(_) => RebalanceReason::ILThreshold,
+                        RebalanceRule::Threshold(_) | RebalanceRule::Never => {
+                            RebalanceReason::PriceMove
+                        }
                     },
                     current_il_pct: position.pnl.il_pct,
                 };
@@ -337,7 +357,6 @@ mod tests {
     use super::*;
     use crate::monitor::{MonitorConfig, MonitoredPosition, PositionPnL};
     use crate::transaction::TransactionConfig;
-    use solana_sdk::pubkey::Pubkey;
 
     fn position() -> MonitoredPosition {
         let (address, pool) = (Pubkey::new_unique(), Pubkey::new_unique());
@@ -381,6 +400,7 @@ mod tests {
                 provider,
                 TransactionConfig::default(),
             )),
+            Arc::new(LifecycleTracker::new()),
             ExecutorConfig {
                 auto_execute: true,
                 dry_run,
@@ -406,6 +426,34 @@ mod tests {
         executor.monitor.insert_for_test(position()).await;
 
         assert!(executor.evaluate_all().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn positions_of_other_pools_are_ignored() {
+        let mut executor = executor(true);
+        executor.monitor.insert_for_test(position()).await;
+        executor.set_pool(Pubkey::new_unique());
+
+        // Reading the pool of the position would fail
+        assert!(executor.evaluate_all().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn stopping_does_not_wait_for_the_next_evaluation() {
+        let executor = Arc::new(executor(true));
+        let running = tokio::spawn({
+            let executor = executor.clone();
+            async move { executor.start().await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!running.is_finished());
+
+        executor.stop();
+
+        tokio::time::timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]

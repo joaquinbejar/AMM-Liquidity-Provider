@@ -26,12 +26,18 @@ scrape_configs:
     static_configs:
       - targets: ['localhost:9090']
 
-  # CLMM LP API Server
+  # CLMM LP API Server. The DNS returns every replica
   - job_name: 'clmm-lp-api'
-    static_configs:
-      - targets: ['api:8080']
     metrics_path: /api/v1/metrics
-    scrape_interval: 10s
+    dns_sd_configs:
+      # In Swarm, use tasks.api: api is the address of the load balancer
+      - names: ['api']
+        type: A
+        port: 8080
+        refresh_interval: 15s
+    http_headers:
+      X-API-Key:
+        files: ['/etc/prometheus/api_key']
 
   # PostgreSQL Exporter
   - job_name: 'postgres'
@@ -42,8 +48,3 @@ scrape_configs:
   - job_name: 'node'
     static_configs:
       - targets: ['node-exporter:9100']
-
-  # Nginx Exporter
-  - job_name: 'nginx'
-    static_configs:
-      - targets: ['nginx-exporter:9113']

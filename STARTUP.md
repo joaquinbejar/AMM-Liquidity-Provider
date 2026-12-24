@@ -6,9 +6,9 @@ This guide explains how to start all services in the correct order to have the c
 
 Before starting, ensure you have the following installed:
 
-- **Rust**: 1.75+ (`rustup update stable`)
-- **Node.js**: 18+ (`node --version`)
-- **PostgreSQL**: 14+ (running on port 5432)
+- **Rust**: 1.90+ (`rustup update stable`)
+- **Node.js**: 22.22+ (`node --version`)
+- **PostgreSQL**: 14+ (or Docker, to run it)
 - **Make**: Build automation tool
 
 ## Quick Start (TL;DR)
@@ -23,16 +23,13 @@ docker run -d --name clmm-postgres \
   -e POSTGRES_USER=clmm_user \
   -e POSTGRES_PASSWORD=clmm_password \
   -e POSTGRES_DB=clmm_lp \
-  -p 5432:5432 postgres:14
+  -p 127.0.0.1:5432:5432 postgres:18
 
-# 3. Initialize database
-cargo run --bin clmm-lp-cli -- db init
-
-# 4. Start API server (Terminal 1)
+# 3. Start API server (Terminal 1). It creates the tables
 cargo run --bin clmm-lp-api
 
-# 5. Start Web Dashboard (Terminal 2)
-cd web && npm install && npm run dev
+# 4. Start Web Dashboard (Terminal 2)
+cd web && npm ci && npm run dev
 ```
 
 ---
@@ -50,13 +47,10 @@ cp .env.example .env
 Edit `.env` with your values. At minimum, configure:
 
 ```bash
-# Required for data fetching
-BIRDEYE_API_KEY=your_birdeye_api_key
-
 # Required to start the API (generate the key with: openssl rand -hex 32)
 API_KEYS=<key>:execute
 
-# Required for database
+# Without it, strategies are lost on restart
 DATABASE_URL=postgres://clmm_user:clmm_password@localhost:5432/clmm_lp
 
 # Optional: Solana RPC (defaults to mainnet)
@@ -73,8 +67,8 @@ docker run -d \
   -e POSTGRES_USER=clmm_user \
   -e POSTGRES_PASSWORD=clmm_password \
   -e POSTGRES_DB=clmm_lp \
-  -p 5432:5432 \
-  postgres:14
+  -p 127.0.0.1:5432:5432 \
+  postgres:18
 ```
 
 **Option B: Using local PostgreSQL**
@@ -103,7 +97,7 @@ cargo build --release --workspace
 
 ### Step 4: Initialize Database Schema
 
-Run migrations to create the required tables:
+The API does it when it starts. To do it without the API:
 
 ```bash
 cargo run --bin clmm-lp-cli -- db init
@@ -117,8 +111,8 @@ cargo run --bin clmm-lp-cli -- db status
 
 Expected output:
 ```
-✅ Database connection successful
-📊 Tables: pools, simulations, simulation_results, price_history, optimization_results
+🔍 Checking database connection...
+✅ Connected to database
 ```
 
 ### Step 5: Start the API Server
@@ -161,7 +155,7 @@ Open another terminal and start the web dashboard:
 cd web
 
 # Install dependencies (first time only)
-npm install
+npm ci
 
 # Start development server
 npm run dev
@@ -191,11 +185,9 @@ The services must be started in this order:
 ```
 1. PostgreSQL Database
        ↓
-2. Database Initialization (one-time)
+2. API Server
        ↓
-3. API Server
-       ↓
-4. Web Dashboard
+3. Web Dashboard
 ```
 
 ---
@@ -205,76 +197,29 @@ The services must be started in this order:
 The CLI can be used independently without the API server:
 
 ```bash
-# Analyze a trading pair
-cargo run --bin clmm-lp-cli -- analyze \
-  --symbol-a SOL \
-  --symbol-b USDC \
-  --days 30
+# Price, volume and volatility of an Orca pool
+cargo run --bin clmm-lp-cli -- analyze --pool <POOL_ADDRESS> --days 30
 
-# Run a backtest
-cargo run --bin clmm-lp-cli -- backtest \
-  --symbol-a SOL \
-  --symbol-b USDC \
-  --capital 10000 \
-  --lower-price 80 \
-  --upper-price 120 \
-  --strategy periodic
+# Backtest a strategy with the real history of the pool
+cargo run --bin clmm-lp-cli -- backtest --pool <POOL_ADDRESS> \
+  --capital 10000 --lower 50 --upper 70 --strategy periodic
 
-# Optimize range parameters
-cargo run --bin clmm-lp-cli -- optimize \
-  --symbol-a SOL \
-  --symbol-b USDC \
-  --capital 10000 \
-  --objective sharpe
+# Find the best range and strategy
+cargo run --bin clmm-lp-cli -- optimize --pool <POOL_ADDRESS> \
+  --capital 10000 --objective sharpe
 ```
 
 ---
 
 ## Docker Compose (Full Stack)
 
-For convenience, you can use Docker Compose to start all services:
-
-```yaml
-# docker-compose.yml
-version: '3.8'
-
-services:
-  postgres:
-    image: postgres:18
-    environment:
-      POSTGRES_USER: clmm_user
-      POSTGRES_PASSWORD: clmm_password
-      POSTGRES_DB: clmm_lp
-    ports:
-      - "5432:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-
-  api:
-    build: .
-    ports:
-      - "8080:8080"
-    environment:
-      DATABASE_URL: postgres://clmm_user:clmm_password@postgres:5432/clmm_lp
-      RUST_LOG: info
-    depends_on:
-      - postgres
-
-  web:
-    build: ./web
-    ports:
-      - "3000:3000"
-    depends_on:
-      - api
-
-volumes:
-  postgres_data:
-```
-
-Start with:
+The images, the Compose file and the monitoring are in [Docker/](./Docker/README.md):
 
 ```bash
-docker-compose up -d
+cd Docker
+cp .env.example .env
+# Edit .env: POSTGRES_PASSWORD and API_KEYS are required
+docker compose up -d
 ```
 
 ---
@@ -307,7 +252,7 @@ Error: Address already in use (os error 48)
 lsof -i :8080
 
 # Kill it
-kill -9 <PID>
+kill <PID>
 
 # Or use a different port
 API_PORT=8081 cargo run --bin clmm-lp-api
@@ -325,20 +270,6 @@ AggregateError [ECONNREFUSED]
 ```bash
 cargo run --bin clmm-lp-api
 ```
-
-### Missing Birdeye API Key
-
-```
-Error: BIRDEYE_API_KEY not set
-```
-
-**Solution**: Add your Birdeye API key to `.env`:
-
-```bash
-BIRDEYE_API_KEY=your_api_key_here
-```
-
-Get an API key at: https://birdeye.so/
 
 ---
 
@@ -372,7 +303,7 @@ curl -s http://localhost:3000 | head -1
 docker stop clmm-postgres
 
 # Stop all (Docker Compose)
-docker-compose down
+cd Docker && docker compose down
 ```
 
 ---

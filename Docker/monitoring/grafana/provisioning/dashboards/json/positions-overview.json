@@ -23,13 +23,21 @@
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              { "color": "green", "value": null }
+              {
+                "color": "green",
+                "value": null
+              }
             ]
           },
           "unit": "short"
         }
       },
-      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 0 },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 0,
+        "y": 0
+      },
       "id": 1,
       "options": {
         "colorMode": "value",
@@ -37,7 +45,9 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": [
+            "lastNotNull"
+          ],
           "fields": "",
           "values": false
         },
@@ -46,7 +56,7 @@
       "pluginVersion": "10.0.0",
       "targets": [
         {
-          "expr": "clmm_positions_total",
+          "expr": "max(clmm_positions_total)",
           "legendFormat": "Total Positions",
           "refId": "A"
         }
@@ -68,13 +78,21 @@
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              { "color": "green", "value": null }
+              {
+                "color": "green",
+                "value": null
+              }
             ]
           },
           "unit": "short"
         }
       },
-      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 0 },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 6,
+        "y": 0
+      },
       "id": 2,
       "options": {
         "colorMode": "value",
@@ -82,7 +100,9 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": [
+            "lastNotNull"
+          ],
           "fields": "",
           "values": false
         },
@@ -91,7 +111,7 @@
       "pluginVersion": "10.0.0",
       "targets": [
         {
-          "expr": "sum(clmm_position_in_range)",
+          "expr": "sum(max by (position_address) (clmm_position_in_range))",
           "legendFormat": "In Range",
           "refId": "A"
         }
@@ -113,13 +133,21 @@
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              { "color": "green", "value": null }
+              {
+                "color": "green",
+                "value": null
+              }
             ]
           },
           "unit": "currencyUSD"
         }
       },
-      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 0 },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 12,
+        "y": 0
+      },
       "id": 3,
       "options": {
         "colorMode": "value",
@@ -127,7 +155,9 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": [
+            "lastNotNull"
+          ],
           "fields": "",
           "values": false
         },
@@ -136,7 +166,7 @@
       "pluginVersion": "10.0.0",
       "targets": [
         {
-          "expr": "sum(clmm_position_value_usd)",
+          "expr": "sum(max by (position_address) (clmm_position_value_usd))",
           "legendFormat": "Total Value",
           "refId": "A"
         }
@@ -158,15 +188,29 @@
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              { "color": "green", "value": null },
-              { "color": "yellow", "value": -5 },
-              { "color": "red", "value": -10 }
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": -5
+              },
+              {
+                "color": "red",
+                "value": -10
+              }
             ]
           },
           "unit": "percent"
         }
       },
-      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 0 },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 18,
+        "y": 0
+      },
       "id": 4,
       "options": {
         "colorMode": "value",
@@ -174,7 +218,9 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": [
+            "lastNotNull"
+          ],
           "fields": "",
           "values": false
         },
@@ -183,7 +229,7 @@
       "pluginVersion": "10.0.0",
       "targets": [
         {
-          "expr": "avg(clmm_position_impermanent_loss_percent)",
+          "expr": "avg(max by (position_address) (clmm_position_impermanent_loss_percent))",
           "legendFormat": "Avg IL",
           "refId": "A"
         }
@@ -235,17 +281,28 @@
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              { "color": "green", "value": null }
+              {
+                "color": "green",
+                "value": null
+              }
             ]
           },
           "unit": "currencyUSD"
         }
       },
-      "gridPos": { "h": 10, "w": 12, "x": 0, "y": 6 },
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 0,
+        "y": 6
+      },
       "id": 5,
       "options": {
         "legend": {
-          "calcs": ["mean", "last"],
+          "calcs": [
+            "mean",
+            "last"
+          ],
           "displayMode": "table",
           "placement": "bottom",
           "showLegend": true
@@ -258,12 +315,12 @@
       "pluginVersion": "10.0.0",
       "targets": [
         {
-          "expr": "sum(clmm_position_value_usd)",
+          "expr": "sum(max by (position_address) (clmm_position_value_usd))",
           "legendFormat": "Portfolio Value",
           "refId": "A"
         },
         {
-          "expr": "sum(clmm_position_fees_earned_usd)",
+          "expr": "sum(max by (position_address) (clmm_position_fees_earned_usd))",
           "legendFormat": "Fees Earned",
           "refId": "B"
         }
@@ -315,17 +372,28 @@
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              { "color": "green", "value": null }
+              {
+                "color": "green",
+                "value": null
+              }
             ]
           },
           "unit": "percent"
         }
       },
-      "gridPos": { "h": 10, "w": 12, "x": 12, "y": 6 },
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 12,
+        "y": 6
+      },
       "id": 6,
       "options": {
         "legend": {
-          "calcs": ["mean", "min"],
+          "calcs": [
+            "mean",
+            "min"
+          ],
           "displayMode": "table",
           "placement": "bottom",
           "showLegend": true
@@ -338,7 +406,7 @@
       "pluginVersion": "10.0.0",
       "targets": [
         {
-          "expr": "clmm_position_impermanent_loss_percent",
+          "expr": "max by (position_address) (clmm_position_impermanent_loss_percent)",
           "legendFormat": "{{position_address}}",
           "refId": "A"
         }
@@ -390,17 +458,27 @@
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              { "color": "green", "value": null }
+              {
+                "color": "green",
+                "value": null
+              }
             ]
           },
           "unit": "short"
         }
       },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
       "id": 7,
       "options": {
         "legend": {
-          "calcs": ["sum"],
+          "calcs": [
+            "sum"
+          ],
           "displayMode": "table",
           "placement": "bottom",
           "showLegend": true
@@ -413,12 +491,17 @@
       "pluginVersion": "10.0.0",
       "targets": [
         {
-          "expr": "sum by (status) (rate(clmm_transactions_total[5m]))",
-          "legendFormat": "{{status}}",
+          "expr": "sum(clmm_strategies_running)",
+          "legendFormat": "Strategies",
           "refId": "A"
+        },
+        {
+          "expr": "sum(clmm_leader)",
+          "legendFormat": "Executors (must be 1)",
+          "refId": "B"
         }
       ],
-      "title": "Transaction Status",
+      "title": "Strategies Running",
       "type": "timeseries"
     },
     {
@@ -465,17 +548,28 @@
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              { "color": "green", "value": null }
+              {
+                "color": "green",
+                "value": null
+              }
             ]
           },
-          "unit": "short"
+          "unit": "s"
         }
       },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
       "id": 8,
       "options": {
         "legend": {
-          "calcs": ["mean", "max"],
+          "calcs": [
+            "mean",
+            "max"
+          ],
           "displayMode": "table",
           "placement": "bottom",
           "showLegend": true
@@ -488,19 +582,23 @@
       "pluginVersion": "10.0.0",
       "targets": [
         {
-          "expr": "clmm_priority_fee_lamports / 1000000",
-          "legendFormat": "Priority Fee (SOL)",
+          "expr": "max by (endpoint) (clmm_rpc_latency_seconds)",
+          "legendFormat": "{{endpoint}}",
           "refId": "A"
         }
       ],
-      "title": "Priority Fees (SOL)",
+      "title": "RPC Latency",
       "type": "timeseries"
     }
   ],
   "refresh": "30s",
   "schemaVersion": 38,
   "style": "dark",
-  "tags": ["clmm-lp", "positions", "trading"],
+  "tags": [
+    "clmm-lp",
+    "positions",
+    "trading"
+  ],
   "templating": {
     "list": []
   },

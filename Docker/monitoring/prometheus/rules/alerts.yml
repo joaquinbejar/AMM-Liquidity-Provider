@@ -54,7 +54,7 @@ groups:
 
       - alert: PostgresHighConnections
         expr: |
-          pg_stat_activity_count / pg_settings_max_connections > 0.8
+          sum(pg_stat_activity_count) / max(pg_settings_max_connections) > 0.8
         for: 5m
         labels:
           severity: warning
@@ -64,13 +64,13 @@ groups:
 
       - alert: PostgresSlowQueries
         expr: |
-          rate(pg_stat_activity_max_tx_duration{state="active"}[5m]) > 60
+          max(pg_stat_activity_max_tx_duration{state="active"}) > 60
         for: 5m
         labels:
           severity: warning
         annotations:
           summary: "Slow PostgreSQL queries detected"
-          description: "Long-running queries detected in PostgreSQL"
+          description: "A query has been running for {{ $value | humanizeDuration }}"
 
   # -------------------------------------------------------------------------
   # Position & Trading Alerts
@@ -79,17 +79,17 @@ groups:
     rules:
       - alert: HighImpermanentLoss
         expr: |
-          clmm_position_impermanent_loss_percent > 10
+          max by (position_address) (clmm_position_impermanent_loss_percent) > 10
         for: 15m
         labels:
           severity: warning
         annotations:
           summary: "High impermanent loss on position"
-          description: "Position {{ $labels.position_address }} has IL of {{ $value }}%"
+          description: 'Position {{ $labels.position_address }} has IL of {{ $value | printf "%.1f" }}%'
 
       - alert: PositionOutOfRange
         expr: |
-          clmm_position_in_range == 0
+          min by (position_address) (clmm_position_in_range) == 0
         for: 30m
         labels:
           severity: warning
@@ -97,26 +97,25 @@ groups:
           summary: "Position out of range"
           description: "Position {{ $labels.position_address }} has been out of range for 30+ minutes"
 
-      - alert: TransactionFailureRate
+      - alert: NoStrategyExecutor
         expr: |
-          sum(rate(clmm_transactions_total{status="failed"}[15m])) 
-          / sum(rate(clmm_transactions_total[15m])) > 0.1
-        for: 10m
+          sum(clmm_leader) == 0
+        for: 2m
         labels:
           severity: critical
         annotations:
-          summary: "High transaction failure rate"
-          description: "Transaction failure rate is above 10% (current: {{ $value | humanizePercentage }})"
+          summary: "Nobody executes the strategies"
+          description: "No API replica holds the leader lock: check the database"
 
-      - alert: HighPriorityFees
+      - alert: CircuitBreakerOpen
         expr: |
-          clmm_priority_fee_lamports > 100000
-        for: 5m
+          max(clmm_circuit_breaker_open) == 1
+        for: 1m
         labels:
-          severity: warning
+          severity: critical
         annotations:
-          summary: "High priority fees detected"
-          description: "Priority fees are unusually high: {{ $value }} lamports"
+          summary: "Circuit breaker open"
+          description: "The API stopped following positions after several failures"
 
   # -------------------------------------------------------------------------
   # System Resource Alerts
@@ -160,7 +159,7 @@ groups:
     rules:
       - alert: RPCEndpointDown
         expr: |
-          clmm_rpc_health == 0
+          min by (endpoint) (clmm_rpc_health) == 0
         for: 2m
         labels:
           severity: critical
@@ -170,7 +169,7 @@ groups:
 
       - alert: RPCHighLatency
         expr: |
-          clmm_rpc_latency_seconds > 2
+          max by (endpoint) (clmm_rpc_latency_seconds) > 2
         for: 5m
         labels:
           severity: warning

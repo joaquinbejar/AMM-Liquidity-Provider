@@ -7,8 +7,8 @@ A modern web dashboard for the CLMM Liquidity Provider Strategy Optimizer.
 - **Dashboard**: Portfolio overview with total value, PnL, fees earned, and impermanent loss
 - **Positions**: View and manage LP positions with real-time updates
 - **Strategies**: Create, configure, and monitor automated LP strategies
-- **Pools**: Browse available liquidity pools with metrics
-- **Settings**: Configure API connection and execution settings
+- **Pools**: Browse the Orca pools with the most volume, and their price history
+- **Settings**: API key
 
 ## Tech Stack
 
@@ -25,7 +25,7 @@ A modern web dashboard for the CLMM Liquidity Provider Strategy Optimizer.
 ### Prerequisites
 
 - Node.js 22.22+
-- npm or yarn
+- npm
 
 ### Installation
 
@@ -34,7 +34,7 @@ A modern web dashboard for the CLMM Liquidity Provider Strategy Optimizer.
 cd web
 
 # Install dependencies
-npm install
+npm ci
 
 # Start development server
 npm run dev
@@ -52,11 +52,18 @@ The built files will be in the `dist` directory.
 
 ## Configuration
 
-The dashboard connects to the CLMM LP API server. Configure the API endpoint in the Settings page or via environment variables:
+The development server proxies `/api` to `http://localhost:8080`: change it in
+`vite.config.ts`. In production, nginx does the same (`Docker/nginx.conf`).
+
+Set the API key in the Settings page. It is only kept in that tab.
+
+## API Types
+
+`src/lib/schema.ts` is generated from the API. Update it after changing the API (it needs
+Rust). The CI checks it:
 
 ```bash
-# .env.local
-VITE_API_URL=http://localhost:8080
+npm run api-types
 ```
 
 ## Project Structure
@@ -70,6 +77,7 @@ web/
 │   ├── hooks/          # Custom React hooks
 │   ├── lib/            # Utilities and API client
 │   │   ├── api.ts      # API client functions
+│   │   ├── schema.ts   # Types generated from the API
 │   │   ├── utils.ts    # Utility functions
 │   │   └── websocket.ts # WebSocket client
 │   ├── pages/          # Page components

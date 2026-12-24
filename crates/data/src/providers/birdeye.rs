@@ -1,7 +1,7 @@
 //! Birdeye API provider for market data.
 
 use crate::MarketDataProvider;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use clmm_lp_domain::entities::price_candle::PriceCandle;
 use clmm_lp_domain::entities::token::Token;
@@ -28,6 +28,7 @@ struct BirdeyeCandle {
     h: f64,
     l: f64,
     c: f64,
+    /// Volume in units of the token, not in USD.
     v: f64,
     #[serde(rename = "unixTime")]
     unix_time: u64,
@@ -50,20 +51,20 @@ impl BirdeyeProvider {
         }
     }
 
-    fn map_resolution(&self, seconds: u64) -> &'static str {
-        match seconds {
+    fn map_resolution(seconds: u64) -> Result<&'static str> {
+        Ok(match seconds {
             60 => "1m",
             180 => "3m",
             300 => "5m",
             900 => "15m",
             1800 => "30m",
-            3600 => "1h",
-            7200 => "2h",
-            14400 => "4h",
-            43200 => "12h",
-            86400 => "1d",
-            _ => "1h", // Default fallback
-        }
+            3600 => "1H",
+            7200 => "2H",
+            14400 => "4H",
+            43200 => "12H",
+            86400 => "1D",
+            _ => bail!("Birdeye has no candles of {seconds} seconds"),
+        })
     }
 }
 
@@ -77,16 +78,15 @@ impl MarketDataProvider for BirdeyeProvider {
         end_time: u64,
         resolution: u64,
     ) -> Result<Vec<PriceCandle>> {
-        let is_token_b_usd = token_b.symbol.to_uppercase().contains("USD");
-
-        if !is_token_b_usd {
-            tracing::warn!(
-                "Cross-pair fetching (non-USD quote) not fully implemented. Returning {}/USD",
-                token_a.symbol
+        // Birdeye only gives prices in USD
+        if !token_b.symbol.to_uppercase().contains("USD") {
+            bail!(
+                "Birdeye has no {}/{} prices",
+                token_a.symbol,
+                token_b.symbol
             );
         }
-
-        let resolution_str = self.map_resolution(resolution);
+        let resolution_str = Self::map_resolution(resolution)?;
         let url = format!(
             "https://public-api.birdeye.so/defi/ohlcv?address={}&type={}&time_from={}&time_to={}",
             token_a.mint_address, resolution_str, start_time, end_time
@@ -117,19 +117,9 @@ impl MarketDataProvider for BirdeyeProvider {
             .items
             .into_iter()
             .map(|item| {
-                let open = Decimal::from_f64(item.o).unwrap_or(Decimal::ZERO);
-                let high = Decimal::from_f64(item.h).unwrap_or(Decimal::ZERO);
-                let low = Decimal::from_f64(item.l).unwrap_or(Decimal::ZERO);
-                let close = Decimal::from_f64(item.c).unwrap_or(Decimal::ZERO);
-
-                let vol_usd = Decimal::from_f64(item.v).unwrap_or(Decimal::ZERO);
-                let vol_token = if close.is_zero() {
-                    Decimal::ZERO
-                } else {
-                    vol_usd / close
-                };
-
-                let vol_amount = Amount::from_decimal(vol_token, token_a.decimals)
+                let decimal =
+                    |value| Decimal::from_f64(value).context("Birdeye returned an invalid number");
+                let volume = Amount::from_decimal(decimal(item.v)?, token_a.decimals)
                     .context("Birdeye returned an invalid volume")?;
 
                 Ok(PriceCandle {
@@ -137,15 +127,27 @@ impl MarketDataProvider for BirdeyeProvider {
                     token_b: token_b.clone(),
                     start_timestamp: item.unix_time,
                     duration_seconds: resolution,
-                    open: Price::new(open),
-                    high: Price::new(high),
-                    low: Price::new(low),
-                    close: Price::new(close),
-                    volume_token_a: vol_amount,
+                    open: Price::new(decimal(item.o)?),
+                    high: Price::new(decimal(item.h)?),
+                    low: Price::new(decimal(item.l)?),
+                    close: Price::new(decimal(item.c)?),
+                    volume_token_a: volume,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
 
         Ok(candles)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_resolution_is_an_error() {
+        assert_eq!(BirdeyeProvider::map_resolution(3600).unwrap(), "1H");
+        assert!(BirdeyeProvider::map_resolution(0).is_err());
+        assert!(BirdeyeProvider::map_resolution(3601).is_err());
     }
 }

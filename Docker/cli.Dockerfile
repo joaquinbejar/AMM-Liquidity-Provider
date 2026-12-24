@@ -4,7 +4,7 @@
 # Multi-stage build for optimized production image
 #
 # Build: docker build -f Docker/cli.Dockerfile -t clmm-lp-cli .
-# Run:   docker run clmm-lp-cli analyze --symbol-a SOL --days 30
+# Run:   docker run clmm-lp-cli analyze --pool <POOL_ADDRESS>
 # =============================================================================
 
 # -----------------------------------------------------------------------------

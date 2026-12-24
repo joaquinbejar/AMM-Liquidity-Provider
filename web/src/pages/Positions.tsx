@@ -1,13 +1,18 @@
+import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Link } from 'react-router'
+import { Link, useSearchParams } from 'react-router'
 import { Plus, RefreshCw } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
+import { OpenPositionForm } from '@/components/PositionForms'
+import { QueryMessage } from '@/components/QueryMessage'
 import { getPositions } from '@/lib/api'
 import { formatUSD, formatPercent, shortenAddress } from '@/lib/utils'
 
 export default function Positions() {
-  const { data, isLoading, refetch } = useQuery({
+  const pool = useSearchParams()[0].get('pool') ?? ''
+  const [opening, setOpening] = useState(pool !== '')
+  const { data, error, refetch } = useQuery({
     queryKey: ['positions'],
     queryFn: getPositions,
     refetchInterval: 30000,
@@ -24,20 +29,22 @@ export default function Positions() {
             <RefreshCw className="h-4 w-4 mr-2" />
             Refresh
           </Button>
-          <Button size="sm">
+          <Button size="sm" onClick={() => setOpening(true)}>
             <Plus className="h-4 w-4 mr-2" />
             Open Position
           </Button>
         </div>
       </div>
 
+      {opening && <OpenPositionForm initialPool={pool} onDone={() => setOpening(false)} />}
+
       <Card>
         <CardHeader>
           <CardTitle>All Positions</CardTitle>
         </CardHeader>
         <CardContent>
-          {isLoading ? (
-            <div className="text-center py-8 text-muted-foreground">Loading...</div>
+          {!data ? (
+            <QueryMessage error={error} />
           ) : positions.length === 0 ? (
             <div className="text-center py-8 text-muted-foreground">
               No positions found. Check TRACKED_WALLETS in the backend configuration.

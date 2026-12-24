@@ -6,34 +6,32 @@ use super::{Cache, CacheEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::PathBuf;
-use std::sync::RwLock;
-use std::time::Duration;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tracing::warn;
+
+/// Name of the cache file.
+const FILE_NAME: &str = "cache.json";
 
 /// File-based persistent cache.
+///
+/// Entries live in memory, and every change writes the file again. The file is
+/// replaced in one step, so an interrupted write never damages it. If several
+/// processes share the directory, the last one to write wins.
 #[derive(Debug)]
 pub struct FileCache {
-    /// Directory where cache files are stored.
+    /// Directory where the cache file is stored.
     cache_dir: PathBuf,
-    /// In-memory index of cache entries.
-    index: RwLock<HashMap<String, CacheEntryMetadata>>,
-    /// Whether to use a single file or multiple files.
-    single_file: bool,
+    /// Entries. The lock also covers the file.
+    entries: Mutex<HashMap<String, SerializedEntry>>,
 }
 
-/// Metadata for a cache entry (stored in index).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CacheEntryMetadata {
-    /// Expiration timestamp in seconds since epoch.
-    expires_at: u64,
-    /// File path for multi-file mode, or key for single-file mode.
-    location: String,
-}
-
-/// Single-file cache format.
-#[derive(Debug, Serialize, Deserialize, Default)]
-struct CacheFile {
-    entries: HashMap<String, SerializedEntry>,
+/// Cache file format.
+#[derive(Serialize, Deserialize, Default)]
+struct CacheFile<E> {
+    entries: E,
 }
 
 /// Serialized cache entry.
@@ -47,38 +45,29 @@ impl FileCache {
     /// Creates a new file cache in the specified directory.
     ///
     /// # Arguments
-    /// * `cache_dir` - Directory to store cache files
+    /// * `cache_dir` - Directory to store the cache file
     ///
     /// # Errors
     /// Returns an error if the directory cannot be created
-    pub fn new(cache_dir: PathBuf) -> std::io::Result<Self> {
+    pub fn new(cache_dir: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&cache_dir)?;
 
-        let cache = Self {
-            cache_dir,
-            index: RwLock::new(HashMap::new()),
-            single_file: true,
+        let path = cache_dir.join(FILE_NAME);
+        let entries = match fs::read(&path) {
+            Ok(content) => serde_json::from_slice(&content)
+                .map(|file: CacheFile<_>| file.entries)
+                .unwrap_or_else(|e| {
+                    warn!(path = %path.display(), error = %e, "Ignoring a damaged cache");
+                    HashMap::new()
+                }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => HashMap::new(),
+            Err(e) => return Err(e),
         };
 
-        // Load existing cache
-        cache.load_index();
-
-        Ok(cache)
-    }
-
-    /// Creates a file cache using multiple files (one per key).
-    pub fn multi_file(cache_dir: PathBuf) -> std::io::Result<Self> {
-        fs::create_dir_all(&cache_dir)?;
-
-        let cache = Self {
+        Ok(Self {
             cache_dir,
-            index: RwLock::new(HashMap::new()),
-            single_file: false,
-        };
-
-        cache.load_index();
-
-        Ok(cache)
+            entries: Mutex::new(entries),
+        })
     }
 
     /// Returns the cache directory path.
@@ -87,244 +76,82 @@ impl FileCache {
         &self.cache_dir
     }
 
-    /// Loads the cache index from disk.
-    fn load_index(&self) {
-        if self.single_file {
-            self.load_single_file_index();
-        } else {
-            self.load_multi_file_index();
-        }
-    }
-
-    /// Loads index from single cache file.
-    fn load_single_file_index(&self) {
-        let cache_file = self.cache_dir.join("cache.json");
-        if let Ok(content) = fs::read_to_string(&cache_file)
-            && let Ok(cache_data) = serde_json::from_str::<CacheFile>(&content)
-        {
-            let mut index = self.index.write().unwrap();
-            for (key, entry) in cache_data.entries {
-                index.insert(
-                    key.clone(),
-                    CacheEntryMetadata {
-                        expires_at: entry.expires_at,
-                        location: key,
-                    },
-                );
-            }
-        }
-    }
-
-    /// Loads index from multiple cache files.
-    fn load_multi_file_index(&self) {
-        if let Ok(entries) = fs::read_dir(&self.cache_dir) {
-            let mut index = self.index.write().unwrap();
-            for entry in entries.flatten() {
-                if let Some(filename) = entry.file_name().to_str()
-                    && filename.ends_with(".cache")
-                {
-                    let key = filename.trim_end_matches(".cache").to_string();
-                    if let Ok(content) = fs::read_to_string(entry.path())
-                        && let Ok(cached) = serde_json::from_str::<SerializedEntry>(&content)
-                    {
-                        index.insert(
-                            key.clone(),
-                            CacheEntryMetadata {
-                                expires_at: cached.expires_at,
-                                location: entry.path().to_string_lossy().to_string(),
-                            },
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// Saves the cache to disk (single-file mode).
-    fn save_single_file(&self) {
-        let cache_file = self.cache_dir.join("cache.json");
-
-        // Read existing cache
-        let mut cache_data = if let Ok(content) = fs::read_to_string(&cache_file) {
-            serde_json::from_str(&content).unwrap_or_default()
-        } else {
-            CacheFile::default()
-        };
-
-        // Update with current index
-        let index = self.index.read().unwrap();
-        cache_data.entries.retain(|k, _| index.contains_key(k));
-
-        // Write back
-        if let Ok(content) = serde_json::to_string_pretty(&cache_data) {
-            let _ = fs::write(&cache_file, content);
-        }
-    }
-
-    /// Generates a safe filename from a cache key.
-    fn key_to_filename(&self, key: &str) -> String {
-        // Replace unsafe characters
-        let safe_key: String = key
-            .chars()
-            .map(|c| {
-                if c.is_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        format!("{}.cache", safe_key)
-    }
-
     /// Removes expired entries from disk.
     pub fn cleanup_expired(&self) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let mut entries = self.lock();
+        entries.retain(|_, entry| !entry.is_expired());
+        self.save(&entries);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, SerializedEntry>> {
+        // Every change of the map is a single call, so it is always consistent
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Replaces the file. A cache that cannot be saved still works in memory.
+    fn save(&self, entries: &HashMap<String, SerializedEntry>) {
+        if let Err(e) = self.try_save(entries) {
+            warn!(directory = %self.cache_dir.display(), error = %e, "Failed to save the cache");
+        }
+    }
+
+    fn try_save(&self, entries: &HashMap<String, SerializedEntry>) -> io::Result<()> {
+        // In the same directory: renaming between file systems is not atomic
+        let temporary = self
+            .cache_dir
+            .join(format!("{FILE_NAME}.{}.tmp", std::process::id()));
+        let content = serde_json::to_vec(&CacheFile { entries })?;
+        let result = fs::write(&temporary, content)
+            .and_then(|()| fs::rename(&temporary, self.cache_dir.join(FILE_NAME)));
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
+}
+
+impl SerializedEntry {
+    fn is_expired(&self) -> bool {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-
-        let mut index = self.index.write().unwrap();
-        let expired_keys: Vec<String> = index
-            .iter()
-            .filter(|(_, meta)| meta.expires_at <= now)
-            .map(|(k, _)| k.clone())
-            .collect();
-
-        for key in expired_keys {
-            if !self.single_file {
-                let filename = self.key_to_filename(&key);
-                let file_path = self.cache_dir.join(&filename);
-                let _ = fs::remove_file(file_path);
-            }
-            index.remove(&key);
-        }
-
-        if self.single_file {
-            drop(index);
-            self.save_single_file();
-        }
+        self.expires_at <= now
     }
 }
 
 impl Cache for FileCache {
     fn get(&self, key: &str) -> Option<Vec<u8>> {
-        let index = self.index.read().ok()?;
-        let meta = index.get(key)?;
-
-        // Check expiration
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        if meta.expires_at <= now {
-            return None;
-        }
-
-        if self.single_file {
-            // Read from single cache file
-            let cache_file = self.cache_dir.join("cache.json");
-            let content = fs::read_to_string(&cache_file).ok()?;
-            let cache_data: CacheFile = serde_json::from_str(&content).ok()?;
-            cache_data.entries.get(key).map(|e| e.data.clone())
-        } else {
-            // Read from individual file
-            let filename = self.key_to_filename(key);
-            let file_path = self.cache_dir.join(&filename);
-            let content = fs::read_to_string(&file_path).ok()?;
-            let entry: SerializedEntry = serde_json::from_str(&content).ok()?;
-            Some(entry.data)
-        }
+        self.lock()
+            .get(key)
+            .filter(|entry| !entry.is_expired())
+            .map(|entry| entry.data.clone())
     }
 
     fn set(&self, key: &str, value: Vec<u8>, ttl: Duration) {
-        let entry = CacheEntry::new(value.clone(), ttl);
-
-        // Update index
-        {
-            let mut index = self.index.write().unwrap();
-            index.insert(
-                key.to_string(),
-                CacheEntryMetadata {
-                    expires_at: entry.expires_at,
-                    location: key.to_string(),
-                },
-            );
-        }
-
-        if self.single_file {
-            // Update single cache file
-            let cache_file = self.cache_dir.join("cache.json");
-            let mut cache_data = if let Ok(content) = fs::read_to_string(&cache_file) {
-                serde_json::from_str(&content).unwrap_or_default()
-            } else {
-                CacheFile::default()
-            };
-
-            cache_data.entries.insert(
-                key.to_string(),
-                SerializedEntry {
-                    data: value,
-                    expires_at: entry.expires_at,
-                },
-            );
-
-            if let Ok(content) = serde_json::to_string_pretty(&cache_data) {
-                let _ = fs::write(&cache_file, content);
-            }
-        } else {
-            // Write to individual file
-            let filename = self.key_to_filename(key);
-            let file_path = self.cache_dir.join(&filename);
-            let serialized = SerializedEntry {
-                data: value,
-                expires_at: entry.expires_at,
-            };
-
-            if let Ok(content) = serde_json::to_string_pretty(&serialized) {
-                let _ = fs::write(&file_path, content);
-            }
-        }
+        let CacheEntry {
+            data, expires_at, ..
+        } = CacheEntry::new(value, ttl);
+        let mut entries = self.lock();
+        entries.insert(key.to_string(), SerializedEntry { data, expires_at });
+        self.save(&entries);
     }
 
     fn remove(&self, key: &str) {
-        {
-            let mut index = self.index.write().unwrap();
-            index.remove(key);
-        }
-
-        if self.single_file {
-            self.save_single_file();
-        } else {
-            let filename = self.key_to_filename(key);
-            let file_path = self.cache_dir.join(&filename);
-            let _ = fs::remove_file(file_path);
+        let mut entries = self.lock();
+        if entries.remove(key).is_some() {
+            self.save(&entries);
         }
     }
 
     fn clear(&self) {
-        {
-            let mut index = self.index.write().unwrap();
-            index.clear();
-        }
-
-        if self.single_file {
-            let cache_file = self.cache_dir.join("cache.json");
-            let _ = fs::write(&cache_file, "{}");
-        } else if let Ok(entries) = fs::read_dir(&self.cache_dir) {
-            for entry in entries.flatten() {
-                if let Some(filename) = entry.file_name().to_str()
-                    && filename.ends_with(".cache")
-                {
-                    let _ = fs::remove_file(entry.path());
-                }
-            }
-        }
+        let mut entries = self.lock();
+        entries.clear();
+        self.save(&entries);
     }
 
     fn len(&self) -> usize {
-        self.index.read().map(|i| i.len()).unwrap_or(0)
+        self.lock().len()
     }
 }
 
@@ -390,24 +217,34 @@ mod tests {
     }
 
     #[test]
-    fn test_file_cache_multi_file() {
+    fn a_damaged_file_is_ignored_and_replaced() {
         let dir = tempdir().unwrap();
-        let cache = FileCache::multi_file(dir.path().to_path_buf()).unwrap();
+        fs::write(dir.path().join(FILE_NAME), "{\"entries\": {").unwrap();
 
-        cache.set("key1", vec![1, 2, 3], Duration::from_secs(3600));
-        cache.set("key2", vec![4, 5, 6], Duration::from_secs(3600));
+        let cache = FileCache::new(dir.path().to_path_buf()).unwrap();
+        assert!(cache.is_empty());
+        cache.set("key", vec![1], Duration::from_secs(3600));
 
-        assert_eq!(cache.get("key1"), Some(vec![1, 2, 3]));
-        assert_eq!(cache.get("key2"), Some(vec![4, 5, 6]));
+        let reopened = FileCache::new(dir.path().to_path_buf()).unwrap();
+        assert_eq!(reopened.get("key"), Some(vec![1]));
+        // No temporary files left behind
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
-        // Check that individual files were created
-        let files: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".cache"))
-            .collect();
+    #[test]
+    fn concurrent_writes_are_all_kept() {
+        let dir = tempdir().unwrap();
+        let cache = FileCache::new(dir.path().to_path_buf()).unwrap();
 
-        assert_eq!(files.len(), 2);
+        std::thread::scope(|scope| {
+            for i in 0..16_u8 {
+                let cache = &cache;
+                scope.spawn(move || cache.set(&i.to_string(), vec![i], Duration::from_secs(60)));
+            }
+        });
+
+        let reopened = FileCache::new(dir.path().to_path_buf()).unwrap();
+        assert_eq!(reopened.len(), 16);
     }
 
     #[test]

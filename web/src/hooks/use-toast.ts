@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react'
+import { useSyncExternalStore } from 'react'
 
 export interface Toast {
   id: string
@@ -7,26 +7,35 @@ export interface Toast {
   variant?: 'default' | 'destructive'
 }
 
-let toastId = 0
+const DURATION_MS = 6000
 
-export function useToast() {
-  const [toasts, setToasts] = useState<Toast[]>([])
+// Shared by the whole application: whoever shows a toast is not who renders it
+let toasts: Toast[] = []
+let lastId = 0
+const listeners = new Set<() => void>()
 
-  const toast = useCallback(({ title, description, variant = 'default' }: Omit<Toast, 'id'>) => {
-    const id = String(++toastId)
-    setToasts((prev) => [...prev, { id, title, description, variant }])
-    
-    // Auto dismiss after 5 seconds
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id))
-    }, 5000)
-    
-    return id
-  }, [])
+function update(next: Toast[]) {
+  toasts = next
+  listeners.forEach((listener) => listener())
+}
 
-  const dismiss = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id))
-  }, [])
+export function dismiss(id: string) {
+  update(toasts.filter((t) => t.id !== id))
+}
 
-  return { toasts, toast, dismiss }
+export function toast(options: Omit<Toast, 'id'>) {
+  const id = String(++lastId)
+  update([...toasts, { ...options, id }])
+  setTimeout(() => dismiss(id), DURATION_MS)
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
+export function useToasts(): Toast[] {
+  return useSyncExternalStore(subscribe, () => toasts)
 }

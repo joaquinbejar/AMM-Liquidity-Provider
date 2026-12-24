@@ -6,6 +6,7 @@
 use clmm_lp_protocols::prelude::PositionSnapshot;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
+use serde::{Deserialize, Serialize};
 use solana_sdk::pubkey::Pubkey;
 use std::collections::HashMap;
 use tracing::info;
@@ -46,7 +47,7 @@ pub struct PositionPnL {
 }
 
 /// Fees of one token since the baseline.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct FeeCounter {
     baseline: u64,
     last_pending: u64,
@@ -75,10 +76,12 @@ impl FeeCounter {
     }
 }
 
-/// Baseline of a position.
-#[derive(Debug, Clone)]
-struct Entry {
+/// Where the PnL of a position starts. The chain does not store it, so it has
+/// to be saved to survive a restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PnLBaseline {
     since: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "u128_string")]
     liquidity: u128,
     amount_a: u64,
     amount_b: u64,
@@ -91,7 +94,7 @@ struct Entry {
 #[derive(Debug, Default)]
 pub struct PnLTracker {
     /// Baselines by position.
-    entries: HashMap<Pubkey, Entry>,
+    entries: HashMap<Pubkey, PnLBaseline>,
 }
 
 impl PnLTracker {
@@ -129,7 +132,7 @@ impl PnLTracker {
             info!(position = %address, "Liquidity changed, PnL starts again");
             self.entries.remove(&address);
         }
-        let entry = self.entries.entry(address).or_insert_with(|| Entry {
+        let entry = self.entries.entry(address).or_insert_with(|| PnLBaseline {
             since: now,
             liquidity: snapshot.position.liquidity,
             amount_a: snapshot.amount_a,
@@ -171,9 +174,35 @@ impl PnLTracker {
         })
     }
 
+    /// Replaces the baselines of these positions.
+    pub fn restore(&mut self, baselines: HashMap<Pubkey, PnLBaseline>) {
+        self.entries.extend(baselines);
+    }
+
+    /// Returns the baseline of a position.
+    #[must_use]
+    pub fn baseline(&self, position: &Pubkey) -> Option<&PnLBaseline> {
+        self.entries.get(position)
+    }
+
     /// Forgets a position.
     pub fn remove(&mut self, position: &Pubkey) {
         self.entries.remove(position);
+    }
+}
+
+/// JSON numbers cannot hold every `u128`.
+mod u128_string {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(value: &u128, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(value)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(D::Error::custom)
     }
 }
 
@@ -280,6 +309,27 @@ pub(crate) mod tests {
         assert_eq!(pnl.net_pnl_usd, dec!(20));
         assert_eq!(pnl.net_pnl_pct, dec!(10));
         assert_eq!(pnl.apy, dec!(365));
+    }
+
+    #[test]
+    fn a_saved_baseline_keeps_the_pnl_after_a_restart() {
+        let mut tracker = PnLTracker::new();
+        let start = chrono::Utc::now();
+        let mut snapshot = snapshot(SOL, 0);
+        snapshot.position.liquidity = u128::MAX;
+        let address = snapshot.position.address;
+        tracker.update(&snapshot, dec!(50), dec!(1), start).unwrap();
+        let saved = serde_json::to_value(tracker.baseline(&address)).unwrap();
+
+        let mut restarted = PnLTracker::new();
+        let baseline = serde_json::from_value(saved).unwrap();
+        restarted.restore(HashMap::from([(address, baseline)]));
+        let pnl = restarted
+            .update(&snapshot, dec!(60), dec!(1), start)
+            .unwrap();
+
+        assert_eq!(pnl.net_pnl_usd, dec!(10));
+        assert_eq!(pnl.tracked_since, Some(start));
     }
 
     #[test]

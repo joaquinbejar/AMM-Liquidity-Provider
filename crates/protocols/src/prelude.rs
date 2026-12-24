@@ -9,7 +9,9 @@
 //! ```
 
 // RPC provider
-pub use crate::rpc::{CommitmentLevel, EndpointHealth, HealthChecker, RpcConfig, RpcProvider};
+pub use crate::rpc::{
+    AccountNotFound, CommitmentLevel, EndpointHealth, HealthChecker, RpcConfig, RpcProvider,
+};
 
 // Orca
 pub use crate::orca::account::AccountError;

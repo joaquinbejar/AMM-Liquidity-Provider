@@ -198,58 +198,82 @@ pub struct ListPositionsResponse {
 // Strategy Models
 // ============================================================================
 
-/// Request to create a strategy.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+/// Request to create or replace a strategy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct CreateStrategyRequest {
     /// Strategy name.
     pub name: String,
-    /// Pool address.
+    /// What it is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Pool whose positions it manages.
     pub pool_address: String,
     /// Strategy type.
     pub strategy_type: StrategyType,
     /// Strategy parameters.
+    #[serde(default)]
     pub parameters: StrategyParameters,
-    /// Whether to auto-execute.
+    /// Whether to execute the decisions. Without it, they are only logged.
     #[serde(default)]
     pub auto_execute: bool,
-    /// Whether to run in dry-run mode.
-    #[serde(default)]
+    /// Whether to only simulate the actions. The dry run of the server wins.
+    #[serde(default = "default_dry_run")]
     pub dry_run: bool,
 }
 
-/// Strategy type.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+fn default_dry_run() -> bool {
+    true
+}
+
+/// Strategy type. They are the same ones of the simulations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StrategyType {
-    /// Static range strategy.
+    /// Never rebalances.
+    #[default]
     StaticRange,
-    /// Periodic rebalancing.
+    /// Rebalances every `min_rebalance_interval_hours`.
     Periodic,
-    /// Threshold-based rebalancing.
+    /// Rebalances out of range, or `rebalance_threshold_pct` away from its center.
     Threshold,
-    /// IL limit strategy.
+    /// Rebalances out of range, or with an impermanent loss of
+    /// `rebalance_threshold_pct`.
     IlLimit,
 }
 
-/// Strategy parameters.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+impl StrategyType {
+    /// Name used in the API and in the database.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StaticRange => "static_range",
+            Self::Periodic => "periodic",
+            Self::Threshold => "threshold",
+            Self::IlLimit => "il_limit",
+        }
+    }
+}
+
+/// Strategy parameters. Percentages are like 5 for a 5%.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct StrategyParameters {
-    /// Tick range width.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tick_width: Option<i32>,
-    /// Rebalance threshold percentage.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Total width of the new ranges (10 is ±5%). Default: 10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub range_width_pct: Option<Decimal>,
+    /// What causes a rebalance, for the threshold and IL limit types. Default: 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>)]
     pub rebalance_threshold_pct: Option<Decimal>,
-    /// Maximum IL percentage.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Impermanent loss that closes the position. Default: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>)]
     pub max_il_pct: Option<Decimal>,
-    /// Evaluation interval in seconds.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Evaluation interval in seconds. Default: 300.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_interval_secs: Option<u64>,
-    /// Minimum rebalance interval in hours.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Minimum hours between rebalances. Default: 24.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_rebalance_interval_hours: Option<u64>,
 }
 
@@ -260,6 +284,9 @@ pub struct StrategyResponse {
     pub id: String,
     /// Strategy name.
     pub name: String,
+    /// What it is for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// Pool address.
     pub pool_address: String,
     /// Strategy type.
@@ -268,6 +295,8 @@ pub struct StrategyResponse {
     pub parameters: StrategyParameters,
     /// Whether strategy is running.
     pub running: bool,
+    /// Whether it executes its decisions.
+    pub auto_execute: bool,
     /// Whether in dry-run mode.
     pub dry_run: bool,
     /// Created timestamp.
@@ -287,11 +316,18 @@ pub struct ListStrategiesResponse {
     pub total: usize,
 }
 
-/// Strategy performance response.
+/// Performance of the positions that a strategy manages now.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct StrategyPerformanceResponse {
     /// Strategy ID.
     pub strategy_id: String,
+    /// Positions in its pool.
+    pub positions: u32,
+    /// Positions without prices, not included in the totals.
+    pub unvalued_positions: u32,
+    /// Current value in USD.
+    #[schema(value_type = String)]
+    pub total_value_usd: Decimal,
     /// Total PnL in USD.
     #[schema(value_type = String)]
     pub total_pnl_usd: Decimal,
@@ -301,21 +337,30 @@ pub struct StrategyPerformanceResponse {
     /// Total fees earned in USD.
     #[schema(value_type = String)]
     pub total_fees_usd: Decimal,
-    /// Total IL percentage.
+    /// Mean IL percentage (-5 is a 5% loss).
     #[schema(value_type = String)]
     pub total_il_pct: Decimal,
-    /// Number of rebalances.
+    /// Rebalances since the server started.
     pub rebalance_count: u32,
-    /// Total transaction costs in lamports.
+    /// Transaction costs since the server started, in lamports.
     pub total_tx_costs_lamports: u64,
-    /// Win rate percentage.
-    #[schema(value_type = String)]
-    pub win_rate_pct: Decimal,
 }
 
 // ============================================================================
 // Pool Models
 // ============================================================================
+
+/// Token of a pool.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TokenResponse {
+    /// Mint address.
+    pub mint: String,
+    /// Symbol, if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    /// Decimals.
+    pub decimals: u8,
+}
 
 /// Pool response.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -324,15 +369,15 @@ pub struct PoolResponse {
     pub address: String,
     /// Protocol name.
     pub protocol: String,
-    /// Token A mint.
-    pub token_mint_a: String,
-    /// Token B mint.
-    pub token_mint_b: String,
+    /// Token A.
+    pub token_a: TokenResponse,
+    /// Token B.
+    pub token_b: TokenResponse,
     /// Current tick.
     pub current_tick: i32,
     /// Tick spacing.
     pub tick_spacing: i32,
-    /// Current price.
+    /// Current price of token A in token B.
     #[schema(value_type = String)]
     pub price: Decimal,
     /// Total liquidity.
@@ -348,10 +393,36 @@ pub struct PoolResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>)]
     pub tvl_usd: Option<Decimal>,
-    /// APY estimate.
+    /// Fees of the last day in a year over the TVL, as a percentage. It is the
+    /// mean of the pool, not what a position would earn.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>)]
-    pub apy_estimate: Option<Decimal>,
+    pub fee_apr_pct: Option<Decimal>,
+}
+
+/// Price and volume of an hour.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PoolHour {
+    /// Start of the hour.
+    #[schema(value_type = String)]
+    pub time: chrono::DateTime<chrono::Utc>,
+    /// Last price of token A in token B.
+    #[schema(value_type = String)]
+    pub price: Decimal,
+    /// Volume in token B.
+    #[schema(value_type = String)]
+    pub volume: Decimal,
+}
+
+/// Hourly history of a pool.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PoolHistoryResponse {
+    /// Symbol of token A.
+    pub symbol_a: String,
+    /// Symbol of token B.
+    pub symbol_b: String,
+    /// Hours, oldest first.
+    pub hours: Vec<PoolHour>,
 }
 
 /// List pools response.
@@ -431,54 +502,93 @@ pub struct SimulationRequest {
     pub tick_lower: i32,
     /// Upper tick.
     pub tick_upper: i32,
-    /// Initial capital in USD.
+    /// Initial capital, in token B.
     #[schema(value_type = String)]
-    pub initial_capital_usd: Decimal,
-    /// Start date.
-    #[schema(value_type = String)]
+    pub initial_capital: Decimal,
+    /// First day.
+    #[schema(value_type = String, format = Date)]
     pub start_date: chrono::NaiveDate,
-    /// End date.
-    #[schema(value_type = String)]
+    /// Last day, included.
+    #[schema(value_type = String, format = Date)]
     pub end_date: chrono::NaiveDate,
     /// Strategy type.
     #[serde(default)]
-    pub strategy_type: Option<StrategyType>,
+    pub strategy_type: StrategyType,
+    /// Strategy parameters. The strategy is evaluated every hour.
+    #[serde(default)]
+    pub parameters: StrategyParameters,
+    /// Transaction cost of each rebalance, in token B. Default: 0.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub transaction_cost: Decimal,
+    /// Slippage of the rebalance swaps, as a percentage. Default: 0.1.
+    #[serde(default = "default_swap_slippage")]
+    #[schema(value_type = Option<String>)]
+    pub slippage_pct: Decimal,
 }
 
-/// Simulation response.
+fn default_swap_slippage() -> Decimal {
+    Decimal::new(1, 1)
+}
+
+/// Simulation response. Amounts are in token B, and losses are negative.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SimulationResponse {
-    /// Simulation ID.
-    pub id: String,
     /// Pool address.
     pub pool_address: String,
-    /// Tick range.
-    pub tick_lower: i32,
-    /// Tick range.
-    pub tick_upper: i32,
+    /// Symbol of token A.
+    pub symbol_a: String,
+    /// Symbol of token B.
+    pub symbol_b: String,
+    /// First hour with data. It can be later than the requested one.
+    #[schema(value_type = String)]
+    pub start: chrono::DateTime<chrono::Utc>,
+    /// Last hour with data.
+    #[schema(value_type = String)]
+    pub end: chrono::DateTime<chrono::Utc>,
+    /// Price at the start.
+    #[schema(value_type = String)]
+    pub entry_price: Decimal,
+    /// Price at the end.
+    #[schema(value_type = String)]
+    pub final_price: Decimal,
     /// Initial capital.
     #[schema(value_type = String)]
-    pub initial_capital_usd: Decimal,
-    /// Final value.
+    pub initial_capital: Decimal,
+    /// Final value, with fees.
     #[schema(value_type = String)]
-    pub final_value_usd: Decimal,
+    pub final_value: Decimal,
     /// Total return percentage.
     #[schema(value_type = String)]
     pub total_return_pct: Decimal,
-    /// Fee earnings percentage.
+    /// Fees earned.
     #[schema(value_type = String)]
-    pub fee_earnings_pct: Decimal,
-    /// IL percentage.
+    pub fees_earned: Decimal,
+    /// Impermanent loss.
     #[schema(value_type = String)]
-    pub il_pct: Decimal,
-    /// Sharpe ratio.
+    pub impermanent_loss: Decimal,
+    /// Final value of holding the initial tokens instead.
     #[schema(value_type = String)]
-    pub sharpe_ratio: Decimal,
+    pub hodl_value: Decimal,
+    /// Sharpe ratio, if there is enough data.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub sharpe_ratio: Option<Decimal>,
     /// Max drawdown percentage.
     #[schema(value_type = String)]
     pub max_drawdown_pct: Decimal,
+    /// Percentage of the time in range.
+    #[schema(value_type = String)]
+    pub time_in_range_pct: Decimal,
     /// Number of rebalances.
     pub rebalance_count: u32,
+    /// Cost of the rebalances.
+    #[schema(value_type = String)]
+    pub rebalance_cost: Decimal,
+    /// Whether the strategy closed the position before the end.
+    pub closed_early: bool,
+    /// What the simulation takes for granted.
+    pub assumptions: Vec<String>,
 }
 
 // ============================================================================
@@ -515,8 +625,11 @@ pub enum ServiceStatus {
 pub struct ComponentHealth {
     /// RPC connection status.
     pub rpc: bool,
-    /// Database status.
-    pub database: bool,
+    /// Database status. Missing if there is no database.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database: Option<bool>,
+    /// Whether this replica executes strategies.
+    pub leader: bool,
     /// Circuit breaker status.
     pub circuit_breaker: CircuitBreakerStatus,
 }
@@ -531,23 +644,6 @@ pub enum CircuitBreakerStatus {
     Open,
     /// Circuit is half-open (testing).
     HalfOpen,
-}
-
-/// Metrics response.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct MetricsResponse {
-    /// Request count.
-    pub request_count: u64,
-    /// Error count.
-    pub error_count: u64,
-    /// Average response time in milliseconds.
-    pub avg_response_time_ms: f64,
-    /// Active WebSocket connections.
-    pub active_ws_connections: u32,
-    /// Positions monitored.
-    pub positions_monitored: u32,
-    /// Strategies running.
-    pub strategies_running: u32,
 }
 
 // ============================================================================

@@ -31,7 +31,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/health/ready", get(handlers::readiness));
 
     let read = Router::new()
-        .route("/metrics", get(handlers::metrics))
+        .route("/metrics", get(handlers::get_metrics))
         .route("/positions", get(handlers::list_positions))
         .route("/positions/{address}", get(handlers::get_position))
         .route("/positions/{address}/pnl", get(handlers::get_position_pnl))
@@ -44,6 +44,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/pools", get(handlers::list_pools))
         .route("/pools/{address}", get(handlers::get_pool))
         .route("/pools/{address}/state", get(handlers::get_pool_state))
+        .route("/pools/{address}/history", get(handlers::get_pool_history))
         .route(
             "/analytics/portfolio",
             get(handlers::get_portfolio_analytics),

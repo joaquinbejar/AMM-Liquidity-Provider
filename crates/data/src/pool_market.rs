@@ -1,15 +1,13 @@
 //! Real conditions of a pool: fees and liquidity from the chain, and hourly
 //! price and volume from GeckoTerminal.
 
+use crate::providers::{GeckoTerminalProvider, PoolCandle};
 use anyhow::{Context, Result, bail};
-use clmm_lp_data::prelude::*;
-use clmm_lp_domain::prelude::*;
-use clmm_lp_protocols::prelude::*;
-use clmm_lp_simulation::prelude::*;
-use rust_decimal::Decimal;
-use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use clmm_lp_domain::prelude::{FeeRate, Price, PriceRange};
+use clmm_lp_protocols::prelude::{WhirlpoolReader, tick_to_price};
+use clmm_lp_simulation::prelude::{ConstantLiquidity, HistoricalVolume, SimulationConfig};
+use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::{Decimal, MathematicalOps};
 
 /// Seconds of each step.
 pub const HOUR: u64 = 3600;
@@ -33,39 +31,35 @@ pub struct PoolMarket {
     pub protocol_fee: Decimal,
     /// Current active liquidity.
     pub liquidity: ConstantLiquidity,
-    /// Hourly prices, oldest first.
-    pub prices: Vec<Price>,
-    /// Hourly volumes, for the same hours as the prices.
-    pub volumes: Vec<Decimal>,
+    /// Decimals of the tokens A and B.
+    pub decimals: (u8, u8),
+    /// Hourly prices and volumes, oldest first. At least two.
+    pub candles: Vec<PoolCandle>,
 }
 
 impl PoolMarket {
-    /// Reads the pool and its history.
-    pub async fn load(pool: &str, days: u64) -> Result<Self> {
-        let mut rpc = RpcConfig::default();
-        if let Ok(url) = std::env::var("SOLANA_RPC_URL") {
-            rpc = RpcConfig::new(url);
-        }
-        let reader = WhirlpoolReader::new(Arc::new(RpcProvider::new(rpc)));
+    /// Reads the pool and its history between two Unix timestamps.
+    ///
+    /// # Errors
+    /// Returns an error if the pool cannot be read or has not enough history.
+    pub async fn load(
+        reader: &WhirlpoolReader,
+        history: &GeckoTerminalProvider,
+        pool: &str,
+        start_time: u64,
+        end_time: u64,
+    ) -> Result<Self> {
         let state = reader
             .get_pool_state(pool)
             .await
             .with_context(|| format!("Cannot read the Orca pool {pool}"))?;
         let (decimals_a, decimals_b) = reader.get_decimals(&state).await?;
-        let price = state.price_with_decimals(decimals_a, decimals_b);
 
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        let history = GeckoTerminalProvider::new()
-            .get_pool_history(
-                pool,
-                &state.token_mint_a.to_string(),
-                now.saturating_sub(days * 24 * HOUR),
-                now,
-            )
+        let history = history
+            .get_pool_history(pool, &state.token_mint_a.to_string(), start_time, end_time)
             .await
             .context("Cannot get the history of the pool")?;
-        let candles = history.candles;
-        if candles.len() < 2 {
+        if history.candles.len() < 2 {
             bail!("The pool does not have enough history");
         }
 
@@ -73,14 +67,35 @@ impl PoolMarket {
             pool: pool.to_string(),
             symbol_a: history.symbol_a,
             symbol_b: history.symbol_b,
-            price,
+            price: state.price_with_decimals(decimals_a, decimals_b),
             fee_rate: FeeRate::from_decimal(state.fee_rate()).context("Invalid fee rate")?,
             protocol_fee: Decimal::from(state.protocol_fee_rate_bps) / Decimal::from(10_000),
             liquidity: ConstantLiquidity::from_raw(state.liquidity, decimals_a, decimals_b)
                 .context("Invalid pool liquidity")?,
-            prices: candles.iter().map(|c| Price::new(c.close)).collect(),
-            volumes: candles.iter().map(|c| c.volume_b).collect(),
+            decimals: (decimals_a, decimals_b),
+            candles: history.candles,
         })
+    }
+
+    /// Returns the hourly prices.
+    #[must_use]
+    pub fn prices(&self) -> Vec<Price> {
+        self.candles.iter().map(|c| Price::new(c.close)).collect()
+    }
+
+    /// Returns the hourly volumes.
+    #[must_use]
+    pub fn volume(&self) -> HistoricalVolume {
+        HistoricalVolume(self.candles.iter().map(|c| c.volume_b).collect())
+    }
+
+    /// Returns the prices of a tick range, or `None` if they do not fit in a `Decimal`.
+    #[must_use]
+    pub fn tick_range(&self, tick_lower: i32, tick_upper: i32) -> Option<PriceRange> {
+        let scale =
+            Decimal::TEN.checked_powi(i64::from(self.decimals.0) - i64::from(self.decimals.1))?;
+        let price = |tick| tick_to_price(tick).checked_mul(scale).map(Price::new);
+        Some(PriceRange::new(price(tick_lower)?, price(tick_upper)?))
     }
 
     /// Creates the configuration of a simulation in this pool.
@@ -95,12 +110,12 @@ impl PoolMarket {
 
     /// Returns the mean volume per hour.
     pub fn mean_volume(&self) -> Decimal {
-        self.volumes.iter().sum::<Decimal>() / Decimal::from(self.volumes.len())
+        self.candles.iter().map(|c| c.volume_b).sum::<Decimal>() / Decimal::from(self.candles.len())
     }
 
     /// Returns the annual volatility of the hourly returns.
     pub fn volatility(&self) -> Result<f64> {
-        let prices: Option<Vec<f64>> = self.prices.iter().map(|p| p.value.to_f64()).collect();
+        let prices: Option<Vec<f64>> = self.candles.iter().map(|c| c.close.to_f64()).collect();
         Ok(annual_volatility(
             &prices.context("Invalid price")?,
             HOURS_PER_YEAR,
@@ -134,14 +149,12 @@ impl PoolMarket {
 }
 
 /// Costs of changing a position.
-#[derive(Debug, Clone, Copy, clap::Args)]
+#[derive(Debug, Clone, Copy)]
 pub struct Costs {
     /// Transaction cost of each rebalance, in token B
-    #[arg(long = "tx-cost", default_value = "0.1")]
     pub transaction: Decimal,
 
     /// Slippage of the rebalance swaps (0.001 is 0.1%)
-    #[arg(long, default_value = "0.001")]
     pub slippage: Decimal,
 }
 
@@ -157,14 +170,30 @@ pub fn annual_volatility(prices: &[f64], periods_per_year: f64) -> f64 {
     (variance * periods_per_year).sqrt()
 }
 
-/// Converts a volatility to a decimal for the reports.
-pub fn to_decimal(value: f64) -> Result<Decimal> {
-    Decimal::from_f64(value).context("Invalid number")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ticks_are_converted_with_the_token_decimals() {
+        let market = PoolMarket {
+            pool: String::new(),
+            symbol_a: "SOL".to_string(),
+            symbol_b: "USDC".to_string(),
+            price: Decimal::from(60),
+            fee_rate: FeeRate::from_decimal(Decimal::new(4, 4)).unwrap(),
+            protocol_fee: Decimal::ZERO,
+            liquidity: ConstantLiquidity(Decimal::ONE),
+            decimals: (9, 6),
+            candles: vec![],
+        };
+
+        // Real tick and price of the SOL/USDC pool
+        let range = market.tick_range(-28155, 0).unwrap();
+
+        assert_eq!(range.lower_price.value.round_dp(1), Decimal::new(599, 1));
+        assert_eq!(range.upper_price.value, Decimal::from(1000));
+    }
 
     #[test]
     fn volatility_is_annualized() {

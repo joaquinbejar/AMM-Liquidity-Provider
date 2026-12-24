@@ -1,14 +1,21 @@
 //! Application state shared across handlers.
 
 use crate::auth::AuthConfig;
+use crate::metrics::HttpMetrics;
+use crate::pool_directory::PoolDirectory;
+use crate::store::{DatabaseBaselines, StrategyStore};
+use crate::supervisor::Supervisor;
 use crate::tracking::{TrackingConfig, build_monitor};
+use clmm_lp_data::prelude::{Database, GeckoTerminalProvider};
 use clmm_lp_execution::prelude::{
-    CircuitBreaker, LifecycleTracker, PositionMonitor, StrategyExecutor, TransactionManager,
+    CircuitBreaker, LifecycleTracker, PositionMonitor, TransactionConfig, TransactionManager,
 };
 use clmm_lp_protocols::prelude::{RpcConfig, RpcProvider};
-use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{RwLock, broadcast};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, broadcast};
+use tokio::time::timeout;
 
 /// Application state shared across all handlers.
 #[derive(Clone)]
@@ -23,41 +30,68 @@ pub struct AppState {
     pub circuit_breaker: Arc<CircuitBreaker>,
     /// Lifecycle tracker.
     pub lifecycle: Arc<LifecycleTracker>,
-    /// Active strategies.
-    pub strategies: Arc<RwLock<HashMap<String, StrategyState>>>,
+    /// Strategies.
+    pub strategies: Arc<StrategyStore>,
+    /// Runs the strategies.
+    pub supervisor: Arc<Supervisor>,
+    /// Statistics of the pools.
+    pub pools: Arc<PoolDirectory>,
+    /// Price history of the pools.
+    pub history: Arc<GeckoTerminalProvider>,
+    /// Counters of the HTTP requests.
+    pub http_metrics: Arc<HttpMetrics>,
     /// WebSocket broadcast channel for position updates.
     pub position_updates: broadcast::Sender<PositionUpdate>,
     /// WebSocket broadcast channel for alerts.
     pub alert_updates: broadcast::Sender<AlertUpdate>,
     /// API configuration.
     pub config: ApiConfig,
-    /// Strategy executors by ID.
-    pub executors: Arc<RwLock<HashMap<String, Arc<RwLock<StrategyExecutor>>>>>,
     /// Whether in dry-run mode.
     pub dry_run: bool,
+    /// Last check of the RPC.
+    rpc_check: Arc<Mutex<Option<(Instant, bool)>>>,
 }
 
 impl AppState {
-    /// Creates a new application state.
-    pub fn new(rpc_config: RpcConfig, api_config: ApiConfig) -> Self {
+    /// Creates a new application state. Without a database, the strategies are
+    /// kept in memory.
+    pub fn new(rpc_config: RpcConfig, api_config: ApiConfig, database: Option<Database>) -> Self {
         let provider = Arc::new(RpcProvider::new(rpc_config));
         let tx_manager = Arc::new(TransactionManager::new(
             provider.clone(),
-            clmm_lp_execution::prelude::TransactionConfig::default(),
+            TransactionConfig::default(),
         ));
         let circuit_breaker = Arc::new(CircuitBreaker::default());
         let lifecycle = Arc::new(LifecycleTracker::new());
+        // Nobody leads until the supervisor checks it
+        let leader = Arc::new(AtomicBool::new(false));
 
         let (position_tx, _) = broadcast::channel(1000);
         let (alert_tx, _) = broadcast::channel(1000);
-        let monitor = Arc::new(build_monitor(
+        let mut monitor = build_monitor(
             provider.clone(),
             &api_config.tracking,
             position_tx.clone(),
             alert_tx.clone(),
-        ));
+        )
+        .with_leader_flag(leader.clone());
+        if let Some(database) = &database {
+            monitor = monitor.with_baselines(Arc::new(DatabaseBaselines(database.baselines())));
+        }
+        let monitor = Arc::new(monitor);
 
         let dry_run = api_config.dry_run;
+        let strategies = Arc::new(StrategyStore::new(database));
+        let supervisor = Arc::new(Supervisor::new(
+            strategies.clone(),
+            provider.clone(),
+            monitor.clone(),
+            tx_manager.clone(),
+            lifecycle.clone(),
+            alert_tx.clone(),
+            dry_run,
+            leader,
+        ));
 
         Self {
             provider,
@@ -65,18 +99,34 @@ impl AppState {
             tx_manager,
             circuit_breaker,
             lifecycle,
-            strategies: Arc::new(RwLock::new(HashMap::new())),
+            strategies,
+            supervisor,
+            pools: Arc::default(),
+            history: Arc::new(GeckoTerminalProvider::new()),
+            http_metrics: Arc::default(),
             position_updates: position_tx,
             alert_updates: alert_tx,
             config: api_config,
-            executors: Arc::new(RwLock::new(HashMap::new())),
             dry_run,
+            rpc_check: Arc::default(),
         }
     }
 
-    /// Sets dry-run mode.
-    pub fn set_dry_run(&mut self, dry_run: bool) {
-        self.dry_run = dry_run;
+    /// Whether the RPC answers. The probes are public, so the answer is kept for
+    /// a while: they must not spend the quota of the RPC.
+    pub async fn is_rpc_healthy(&self) -> bool {
+        const TTL: Duration = Duration::from_secs(10);
+        const LIMIT: Duration = Duration::from_secs(5);
+
+        let mut check = self.rpc_check.lock().await;
+        if let Some((time, healthy)) = *check
+            && time.elapsed() < TTL
+        {
+            return healthy;
+        }
+        let healthy = matches!(timeout(LIMIT, self.provider.get_slot()).await, Ok(Ok(_)));
+        *check = Some((Instant::now(), healthy));
+        healthy
     }
 
     /// Broadcasts a position update.
@@ -136,23 +186,6 @@ impl Default for ApiConfig {
     }
 }
 
-/// State for an active strategy.
-#[derive(Debug, Clone)]
-pub struct StrategyState {
-    /// Strategy ID.
-    pub id: String,
-    /// Strategy name.
-    pub name: String,
-    /// Whether strategy is running.
-    pub running: bool,
-    /// Strategy configuration as JSON.
-    pub config: serde_json::Value,
-    /// Created timestamp.
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    /// Last updated timestamp.
-    pub updated_at: chrono::DateTime<chrono::Utc>,
-}
-
 /// Position update for WebSocket broadcast.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PositionUpdate {
@@ -177,4 +210,16 @@ pub struct AlertUpdate {
     pub timestamp: chrono::DateTime<chrono::Utc>,
     /// Related position (if any).
     pub position_address: Option<String>,
+}
+
+impl AlertUpdate {
+    /// Creates an informative alert about the server.
+    pub fn info(message: String) -> Self {
+        Self {
+            level: "info".to_string(),
+            message,
+            timestamp: chrono::Utc::now(),
+            position_address: None,
+        }
+    }
 }

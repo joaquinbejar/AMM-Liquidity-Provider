@@ -3,7 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { getApiKey, setApiKey as storeApiKey } from '@/lib/auth'
-import { connectWebSockets, disconnectWebSockets } from '@/lib/websocket'
+import { connectWebSockets } from '@/lib/websocket'
 
 export default function Settings() {
   const queryClient = useQueryClient()
@@ -12,7 +12,6 @@ export default function Settings() {
 
   const handleSave = () => {
     storeApiKey(apiKey.trim())
-    disconnectWebSockets()
     connectWebSockets()
     queryClient.invalidateQueries()
     setSaved(true)
@@ -31,8 +30,9 @@ export default function Settings() {
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="space-y-2">
-            <label className="block text-sm font-medium">API Key</label>
+            <label htmlFor="api-key" className="block text-sm font-medium">API Key</label>
             <input
+              id="api-key"
               type="password"
               value={apiKey}
               onChange={(e) => {
@@ -53,11 +53,7 @@ export default function Settings() {
         <CardContent className="space-y-2">
           <div className="flex justify-between">
             <span className="text-muted-foreground">Version</span>
-            <span>0.3.0</span>
-          </div>
-          <div className="flex justify-between">
-            <span className="text-muted-foreground">Build</span>
-            <span>Development</span>
+            <span>{__APP_VERSION__}</span>
           </div>
           <div className="flex justify-between">
             <span className="text-muted-foreground">License</span>

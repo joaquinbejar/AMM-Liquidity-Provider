@@ -1,8 +1,8 @@
 //! Middleware components.
 
-use crate::handlers::health::{increment_error_count, increment_request_count};
+use crate::metrics::HttpMetrics;
 use axum::{
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, MatchedPath, Request, State},
     http::StatusCode,
     middleware::Next,
     response::Response,
@@ -12,22 +12,29 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
 
-/// Request logging middleware.
-pub async fn request_logging(request: Request, next: Next) -> Response {
+/// Logs and counts the requests.
+pub async fn request_logging(
+    State(metrics): State<Arc<HttpMetrics>>,
+    request: Request,
+    next: Next,
+) -> Response {
     let method = request.method().clone();
     let uri = request.uri().clone();
     let start = std::time::Instant::now();
 
-    increment_request_count();
+    // The pattern, not the path: each different path would be a new series
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("unmatched", MatchedPath::as_str)
+        .to_string();
 
     let response = next.run(request).await;
 
     let duration = start.elapsed();
     let status = response.status();
 
-    if status.is_server_error() {
-        increment_error_count();
-    }
+    metrics.record(&method, route, status.as_u16(), duration);
 
     debug!(
         method = %method,

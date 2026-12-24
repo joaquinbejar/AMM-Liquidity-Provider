@@ -33,8 +33,9 @@ pub use crate::lifecycle::{
 
 // Monitor
 pub use crate::monitor::{
-    MonitorConfig, MonitorEvent, MonitoredPosition, PnLTracker, PortfolioMetrics, PositionMonitor,
-    PositionPnL, PriceSource, ReconcileResult, StateSynchronizer, SyncState,
+    BaselineStore, MonitorConfig, MonitorEvent, MonitoredPosition, PnLBaseline, PnLTracker,
+    PortfolioMetrics, PositionMonitor, PositionPnL, PriceSource, ReconcileResult,
+    StateSynchronizer, SyncState,
 };
 
 // Scheduler
@@ -43,7 +44,8 @@ pub use crate::scheduler::{Schedule, ScheduleBuilder, ScheduledTask, Scheduler, 
 // Strategy
 pub use crate::strategy::{
     Decision, DecisionConfig, DecisionContext, DecisionEngine, ExecutorConfig, ProfitabilityCheck,
-    RebalanceConfig, RebalanceExecutor, RebalanceParams, RebalanceResult, StrategyExecutor,
+    RebalanceConfig, RebalanceExecutor, RebalanceParams, RebalanceResult, RebalanceRule,
+    StrategyExecutor,
 };
 
 // Sync

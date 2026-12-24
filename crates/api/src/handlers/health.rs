@@ -1,41 +1,29 @@
 //! Health check handlers.
 
-use crate::error::ApiResult;
-use crate::models::{
-    CircuitBreakerStatus, ComponentHealth, HealthResponse, MetricsResponse, ServiceStatus,
-};
+use crate::metrics;
+use crate::models::{CircuitBreakerStatus, ComponentHealth, HealthResponse, ServiceStatus};
 use crate::state::AppState;
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{
+    Json,
+    extract::State,
+    http::{StatusCode, header},
+    response::IntoResponse,
+};
 use clmm_lp_execution::prelude::CircuitState;
 use std::time::Instant;
 
 /// Start time for uptime calculation.
 static START_TIME: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-/// Request counter.
-static REQUEST_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Error counter.
-static ERROR_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// Initializes the start time.
 pub fn init_start_time() {
     START_TIME.get_or_init(Instant::now);
 }
 
-/// Increments the request counter.
-pub fn increment_request_count() {
-    REQUEST_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Increments the error counter.
-pub fn increment_error_count() {
-    ERROR_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// Health check endpoint.
 ///
-/// Returns the current health status of the service.
+/// Returns the current health status of the service. The answer is always 200:
+/// use the readiness probe to decide on the status code.
 #[utoipa::path(
     get,
     path = "/health",
@@ -44,7 +32,7 @@ pub fn increment_error_count() {
         (status = 200, description = "Service health status", body = HealthResponse)
     )
 )]
-pub async fn health_check(State(state): State<AppState>) -> ApiResult<Json<HealthResponse>> {
+pub async fn health_check(State(state): State<AppState>) -> Json<HealthResponse> {
     let uptime = START_TIME.get().map(|t| t.elapsed().as_secs()).unwrap_or(0);
 
     let circuit_state = state.circuit_breaker.state().await;
@@ -55,28 +43,27 @@ pub async fn health_check(State(state): State<AppState>) -> ApiResult<Json<Healt
     };
 
     // Check RPC health
-    let rpc_healthy = state.provider.get_slot().await.is_ok();
+    let (rpc, database) = tokio::join!(state.is_rpc_healthy(), state.strategies.is_healthy());
 
-    let status = if rpc_healthy && circuit_state == CircuitState::Closed {
-        ServiceStatus::Healthy
-    } else if rpc_healthy {
-        ServiceStatus::Degraded
-    } else {
+    let status = if !rpc || database == Some(false) {
         ServiceStatus::Unhealthy
+    } else if circuit_state == CircuitState::Closed {
+        ServiceStatus::Healthy
+    } else {
+        ServiceStatus::Degraded
     };
 
-    let response = HealthResponse {
+    Json(HealthResponse {
         status,
         version: env!("CARGO_PKG_VERSION").to_string(),
         uptime_secs: uptime,
         components: ComponentHealth {
-            rpc: rpc_healthy,
-            database: true, // Placeholder - no DB yet
+            rpc,
+            database,
+            leader: state.supervisor.is_leader(),
             circuit_breaker: circuit_status,
         },
-    };
-
-    Ok(Json(response))
+    })
 }
 
 /// Liveness probe endpoint.
@@ -96,7 +83,7 @@ pub async fn liveness() -> &'static str {
 
 /// Readiness probe endpoint.
 ///
-/// Returns 200 if the service is ready to accept requests.
+/// Returns 200 if the RPC and the database, if there is one, answer.
 #[utoipa::path(
     get,
     path = "/health/ready",
@@ -109,37 +96,30 @@ pub async fn liveness() -> &'static str {
 pub async fn readiness(
     State(state): State<AppState>,
 ) -> Result<&'static str, (StatusCode, &'static str)> {
-    // Check if RPC is available
-    if state.provider.get_slot().await.is_ok() {
+    let (rpc, database) = tokio::join!(state.is_rpc_healthy(), state.strategies.is_healthy());
+    if rpc && database != Some(false) {
         Ok("OK")
     } else {
         Err((StatusCode::SERVICE_UNAVAILABLE, "NOT READY"))
     }
 }
 
-/// Metrics endpoint.
-///
-/// Returns service metrics.
+/// Metrics endpoint, for Prometheus.
 #[utoipa::path(
     get,
     path = "/metrics",
     tag = "Health",
     responses(
-        (status = 200, description = "Service metrics", body = MetricsResponse)
+        (status = 200, description = "Metrics in the text format of Prometheus",
+            body = String, content_type = "text/plain")
     )
 )]
-pub async fn metrics(State(state): State<AppState>) -> ApiResult<Json<MetricsResponse>> {
-    let positions = state.monitor.get_positions().await;
-    let strategies = state.strategies.read().await;
-
-    let response = MetricsResponse {
-        request_count: REQUEST_COUNT.load(std::sync::atomic::Ordering::Relaxed),
-        error_count: ERROR_COUNT.load(std::sync::atomic::Ordering::Relaxed),
-        avg_response_time_ms: 0.0, // Placeholder
-        active_ws_connections: 0,  // Placeholder
-        positions_monitored: positions.len() as u32,
-        strategies_running: strategies.values().filter(|s| s.running).count() as u32,
-    };
-
-    Ok(Json(response))
+pub async fn get_metrics(State(state): State<AppState>) -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        metrics::render(&state).await,
+    )
 }

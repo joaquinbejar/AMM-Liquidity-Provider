@@ -1,15 +1,6 @@
-# Docker Compose for CLMM Liquidity Provider
-# Designed for Docker Swarm deployment
-#
-# Deploy with: docker stack deploy -c docker-compose.yml clmm-lp
-# Remove with: docker stack rm clmm-lp
-
-version: '3.8'
+# CLMM Liquidity Provider, for Docker Compose and Docker Swarm. See README.md
 
 services:
-  # ==========================================================================
-  # PostgreSQL Database
-  # ==========================================================================
   postgres:
     image: postgres:18
     environment:
@@ -17,15 +8,15 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB:-clmm_lp}
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      # Since PostgreSQL 18, the data is in a folder of each version inside this one
+      - postgres_data:/var/lib/postgresql
     networks:
       - clmm-network
+    restart: unless-stopped
     deploy:
       replicas: 1
       restart_policy:
-        condition: on-failure
         delay: 5s
-        max_attempts: 3
       resources:
         limits:
           cpus: '1'
@@ -43,9 +34,9 @@ services:
       retries: 5
       start_period: 30s
 
-  # ==========================================================================
-  # API Server (Rust)
-  # ==========================================================================
+  # Creates and updates the tables when it starts. Every replica answers requests,
+  # but only one of them executes strategies. It has no public port: the web service
+  # is its proxy
   api:
     image: ${REGISTRY:-ghcr.io}/${REPO:-joaquinbejar/clmm-liquidity-provider}/api:${VERSION:-latest}
     build:
@@ -54,7 +45,7 @@ services:
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-clmm_user}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-clmm_lp}
       SOLANA_RPC_URL: ${SOLANA_RPC_URL:-https://api.mainnet-beta.solana.com}
-      BIRDEYE_API_KEY: ${BIRDEYE_API_KEY:-}
+      SOLANA_RPC_BACKUP_URLS: ${SOLANA_RPC_BACKUP_URLS:-}
       # The API does not start unless one of these two is set
       JWT_SECRET: ${JWT_SECRET:-}
       API_KEYS: ${API_KEYS:-}
@@ -64,21 +55,24 @@ services:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
       DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
+      API_RATE_LIMIT_RPM: ${API_RATE_LIMIT_RPM:-100}
+      # Only safe while the API has no public port
+      API_TRUST_PROXY: "true"
       API_HOST: 0.0.0.0
       API_PORT: 8080
       RUST_LOG: ${RUST_LOG:-info}
-    ports:
-      - "8080:8080"
     networks:
       - clmm-network
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    # Time to finish the actions in progress
+    stop_grace_period: 40s
     deploy:
       replicas: ${API_REPLICAS:-2}
       restart_policy:
-        condition: on-failure
         delay: 5s
-        max_attempts: 3
       resources:
         limits:
           cpus: '2'
@@ -94,35 +88,31 @@ services:
       rollback_config:
         parallelism: 1
         delay: 10s
+    # Not the readiness: restarting does not fix the RPC or the database
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/api/v1/health"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/v1/health/live"]
       interval: 30s
-      timeout: 10s
+      timeout: 5s
       retries: 3
       start_period: 60s
 
-  # ==========================================================================
-  # Web Dashboard (React)
-  # ==========================================================================
   web:
     image: ${REGISTRY:-ghcr.io}/${REPO:-joaquinbejar/clmm-liquidity-provider}/web:${VERSION:-latest}
     build:
       context: ..
       dockerfile: Docker/web.Dockerfile
-    environment:
-      VITE_API_URL: ${VITE_API_URL:-http://api:8080}
     ports:
-      - "3000:80"
+      - "${WEB_PORT:-3000}:8080"
     networks:
       - clmm-network
     depends_on:
       - api
+    restart: unless-stopped
     deploy:
-      replicas: ${WEB_REPLICAS:-2}
+      # More than one needs Swarm: with Compose they fight for the port
+      replicas: ${WEB_REPLICAS:-1}
       restart_policy:
-        condition: on-failure
         delay: 5s
-        max_attempts: 3
       resources:
         limits:
           cpus: '0.5'
@@ -136,47 +126,17 @@ services:
         failure_action: rollback
         order: start-first
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:80"]
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/health"]
       interval: 30s
-      timeout: 10s
+      timeout: 5s
       retries: 3
-      start_period: 30s
+      start_period: 10s
 
-  # ==========================================================================
-  # CLI (for running commands/migrations)
-  # ==========================================================================
-  cli:
-    image: ${REGISTRY:-ghcr.io}/${REPO:-joaquinbejar/clmm-liquidity-provider}/cli:${VERSION:-latest}
-    build:
-      context: ..
-      dockerfile: Docker/cli.Dockerfile
-    environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-clmm_user}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-clmm_lp}
-      SOLANA_RPC_URL: ${SOLANA_RPC_URL:-https://api.mainnet-beta.solana.com}
-      BIRDEYE_API_KEY: ${BIRDEYE_API_KEY:-}
-      RUST_LOG: ${RUST_LOG:-info}
-    networks:
-      - clmm-network
-    depends_on:
-      - postgres
-    deploy:
-      mode: replicated
-      replicas: 1
-      restart_policy:
-        condition: none
-    command: ["db", "init"]
-
-# ==========================================================================
-# Networks
-# ==========================================================================
 networks:
+  # An overlay network in Swarm, and a bridge in Compose
   clmm-network:
-    driver: overlay
+    name: clmm-network
     attachable: true
 
-# ==========================================================================
-# Volumes
-# ==========================================================================
 volumes:
   postgres_data:
-    driver: local

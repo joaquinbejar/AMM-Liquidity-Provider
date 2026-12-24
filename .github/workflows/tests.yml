@@ -16,7 +16,21 @@ env:
 jobs:
   run_tests:
     runs-on: ubuntu-latest
-    
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://postgres:test@127.0.0.1:5432/postgres
+
     steps:
       - uses: actions/checkout@v7
 
@@ -30,3 +44,9 @@ jobs:
 
       - name: Run tests
         run: make test
+
+      # Fails if the API changed and the types of the web did not
+      - name: Check the web types
+        run: |
+          npm run --prefix web api-types
+          git diff --exit-code web/src/lib/schema.ts

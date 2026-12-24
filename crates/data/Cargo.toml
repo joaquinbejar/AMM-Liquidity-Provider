@@ -11,6 +11,8 @@ description = { workspace = true }
 
 [dependencies]
 clmm-lp-domain = { workspace = true }
+clmm-lp-protocols = { workspace = true }
+clmm-lp-simulation = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

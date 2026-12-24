@@ -17,20 +17,28 @@ pub mod auth;
 pub mod error;
 /// Request handlers.
 pub mod handlers;
+/// Metrics for Prometheus.
+pub mod metrics;
 /// Middleware components.
 pub mod middleware;
 /// API request/response models.
 pub mod models;
 /// OpenAPI documentation.
 pub mod openapi;
+/// Statistics of the pools.
+pub mod pool_directory;
 /// Route definitions.
 pub mod routes;
 /// Server configuration and startup.
 pub mod server;
-/// Service layer for API operations.
-pub mod services;
 /// Application state.
 pub mod state;
+/// Storage of the strategies.
+pub mod store;
+/// Meaning of the strategy settings.
+mod strategy_settings;
+/// Execution of the strategies.
+pub mod supervisor;
 /// Position tracking setup.
 pub mod tracking;
 /// WebSocket handlers.
@@ -40,6 +48,5 @@ pub use auth::{AuthConfig, AuthConfigError, AuthError, AuthState, Claims, Role};
 pub use error::ApiError;
 pub use openapi::ApiDoc;
 pub use server::{ApiServer, ServerConfig};
-pub use services::{PositionService, StrategyService};
 pub use state::AppState;
 pub use tracking::TrackingConfig;

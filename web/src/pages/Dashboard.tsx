@@ -10,23 +10,24 @@ import {
 } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
+import { QueryMessage } from '@/components/QueryMessage'
 import { getPortfolioAnalytics, getPositions, getHealth } from '@/lib/api'
 import { formatUSD, formatPercent } from '@/lib/utils'
 
 export default function Dashboard() {
-  const { data: analytics, isLoading: analyticsLoading } = useQuery({
+  const { data: analytics } = useQuery({
     queryKey: ['portfolio-analytics'],
     queryFn: getPortfolioAnalytics,
     refetchInterval: 30000,
   })
 
-  const { data: positionsData, isLoading: positionsLoading } = useQuery({
+  const { data: positionsData, error: positionsError } = useQuery({
     queryKey: ['positions'],
     queryFn: getPositions,
     refetchInterval: 30000,
   })
 
-  const { data: health } = useQuery({
+  const { data: health, error: healthError } = useQuery({
     queryKey: ['health'],
     queryFn: getHealth,
     refetchInterval: 30000,
@@ -42,7 +43,7 @@ export default function Dashboard() {
         <div className="flex items-center gap-2">
           <div className={`h-2 w-2 rounded-full ${health?.status === 'healthy' ? 'bg-green-500' : 'bg-yellow-500'}`} />
           <span className="text-sm text-muted-foreground">
-            {health?.status || 'Checking...'}
+            {health?.status ?? (healthError ? 'unreachable' : 'Checking...')}
           </span>
         </div>
       </div>
@@ -56,7 +57,7 @@ export default function Dashboard() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">
-              {analyticsLoading ? '...' : formatUSD(analytics?.total_value_usd || '0')}
+              {!analytics ? '...' : formatUSD(analytics?.total_value_usd || '0')}
             </div>
             <p className="text-xs text-muted-foreground">
               {analytics?.active_positions || 0} active positions
@@ -78,7 +79,7 @@ export default function Dashboard() {
             <div className={`text-2xl font-bold ${
               parseFloat(analytics?.total_pnl_pct || '0') >= 0 ? 'text-green-500' : 'text-red-500'
             }`}>
-              {analyticsLoading ? '...' : formatPercent(analytics?.total_pnl_pct || '0')}
+              {!analytics ? '...' : formatPercent(analytics?.total_pnl_pct || '0')}
             </div>
             <p className="text-xs text-muted-foreground">
               {formatUSD(analytics?.total_pnl_usd || '0')}
@@ -93,7 +94,7 @@ export default function Dashboard() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold text-green-500">
-              {analyticsLoading ? '...' : formatUSD(analytics?.total_fees_usd || '0')}
+              {!analytics ? '...' : formatUSD(analytics?.total_fees_usd || '0')}
             </div>
             <p className="text-xs text-muted-foreground">
               Since tracking started
@@ -108,7 +109,7 @@ export default function Dashboard() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold text-yellow-500">
-              {analyticsLoading ? '...' : formatPercent(analytics?.total_il_pct || '0')}
+              {!analytics ? '...' : formatPercent(analytics?.total_il_pct || '0')}
             </div>
             <p className="text-xs text-muted-foreground">
               Average per position
@@ -121,15 +122,15 @@ export default function Dashboard() {
       <Card>
         <CardHeader className="flex flex-row items-center justify-between">
           <CardTitle>Active Positions</CardTitle>
-          <Link to="/positions">
-            <Button variant="ghost" size="sm">
+          <Button variant="ghost" size="sm" asChild>
+            <Link to="/positions">
               View All <ArrowRight className="ml-2 h-4 w-4" />
-            </Button>
-          </Link>
+            </Link>
+          </Button>
         </CardHeader>
         <CardContent>
-          {positionsLoading ? (
-            <div className="text-center py-8 text-muted-foreground">Loading...</div>
+          {!positionsData ? (
+            <QueryMessage error={positionsError} />
           ) : activePositions.length === 0 ? (
             <div className="text-center py-8 text-muted-foreground">
               No active positions
