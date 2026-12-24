@@ -172,7 +172,7 @@ impl PositionSnapshot {
 }
 
 /// Reads the decimals of a mint account.
-fn mint_decimals(account: &Account) -> Result<u8> {
+pub(crate) fn mint_decimals(account: &Account) -> Result<u8> {
     account
         .data
         .get(MINT_DECIMALS_OFFSET)

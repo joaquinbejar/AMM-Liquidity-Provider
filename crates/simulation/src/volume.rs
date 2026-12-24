@@ -1,52 +1,27 @@
-use clmm_lp_domain::value_objects::amount::Amount;
 use rust_decimal::Decimal;
 
-/// Trait for modeling volume.
+/// Trait for modeling the trading volume of the pool.
 pub trait VolumeModel {
-    /// Returns the volume for the next step as Amount.
-    fn next_volume(&mut self) -> Amount;
-
-    /// Returns the volume for a specific step as Decimal.
-    fn get_volume(&mut self, step: usize) -> Decimal;
+    /// Returns the volume traded during a step, in token B.
+    fn volume(&self, step: usize) -> Decimal;
 }
 
-/// Constant volume model.
-#[derive(Clone)]
-pub struct ConstantVolume {
-    /// The constant volume amount.
-    pub amount: Amount,
-    /// Volume as decimal for convenience.
-    volume_decimal: Decimal,
-}
-
-impl ConstantVolume {
-    /// Creates a new constant volume model from an Amount.
-    #[must_use]
-    pub fn from_amount(amount: Amount) -> Self {
-        Self {
-            amount,
-            volume_decimal: amount.to_decimal(),
-        }
-    }
-
-    /// Creates a new constant volume model from a Decimal.
-    #[must_use]
-    pub fn new(volume: Decimal) -> Self {
-        Self {
-            amount: Amount::from_decimal(volume, 6),
-            volume_decimal: volume,
-        }
-    }
-}
+/// Same volume in every step.
+#[derive(Debug, Clone)]
+pub struct ConstantVolume(pub Decimal);
 
 impl VolumeModel for ConstantVolume {
-    fn next_volume(&mut self) -> Amount {
-        self.amount
-    }
-
-    fn get_volume(&mut self, _step: usize) -> Decimal {
-        self.volume_decimal
+    fn volume(&self, _step: usize) -> Decimal {
+        self.0
     }
 }
 
-// Could add StochasticVolume later
+/// Real volume of each step. Steps without data have no volume.
+#[derive(Debug, Clone)]
+pub struct HistoricalVolume(pub Vec<Decimal>);
+
+impl VolumeModel for HistoricalVolume {
+    fn volume(&self, step: usize) -> Decimal {
+        self.0.get(step).copied().unwrap_or(Decimal::ZERO)
+    }
+}

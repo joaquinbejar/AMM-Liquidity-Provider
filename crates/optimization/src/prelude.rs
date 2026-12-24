@@ -11,22 +11,16 @@
 // Constraints
 pub use crate::constraints::{OptimizationConstraints, PositionConstraints, RebalanceConstraints};
 
+// Market
+pub use crate::market::Market;
+
 // Objective functions
 pub use crate::objective::{
     CompositeObjective, CompositeWeights, MaximizeFees, MaximizeNetPnL, MaximizeSharpeRatio,
     MaximizeTimeInRange, MinimizeIL, ObjectiveFunction, RiskAdjustedReturn,
 };
 
-// Optimizer
-pub use crate::optimizer::{
-    AnalyticalOptimizer, CandidateResult, GridSearchOptimizer, OptimizationConfig, Optimizer,
-};
-
-// Parameter optimizer
-pub use crate::parameter_optimizer::{
-    ILLimitCandidate, ILLimitParams, ParameterOptimizationResult, ParameterOptimizer,
-    PeriodicCandidate, PeriodicParams, ThresholdCandidate, ThresholdParams,
-};
-
-// Range optimizer
-pub use crate::range_optimizer::RangeOptimizer;
+// Optimizers
+pub use crate::parameter_optimizer::{ParameterOptimizer, StrategyCandidate};
+pub use crate::range_optimizer::{RangeCandidate, RangeOptimizer};
+pub use crate::strategy_choice::StrategyChoice;

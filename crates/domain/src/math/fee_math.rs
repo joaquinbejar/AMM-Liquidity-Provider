@@ -54,6 +54,13 @@ impl FeeTier {
     }
 }
 
+/// Divides two liquidities. `None` if the total is zero or the result overflows.
+fn liquidity_share(part: u128, total: u128) -> Option<Decimal> {
+    // Above 96 bits they do not fit in a Decimal, so drop the lowest bits of both
+    let shift = (128 - part.max(total).leading_zeros()).saturating_sub(95);
+    Decimal::from_u128(part >> shift)?.checked_div(Decimal::from_u128(total >> shift)?)
+}
+
 /// Converts basis points to a decimal fee rate.
 ///
 /// # Arguments
@@ -106,12 +113,7 @@ pub fn calculate_lp_fee_share(
     lp_liquidity: u128,
     total_liquidity: u128,
 ) -> Decimal {
-    if total_liquidity == 0 {
-        return Decimal::ZERO;
-    }
-
-    let lp_share = Decimal::from(lp_liquidity) / Decimal::from(total_liquidity);
-    total_fees * lp_share
+    liquidity_share(lp_liquidity, total_liquidity).map_or(Decimal::ZERO, |share| total_fees * share)
 }
 
 /// Calculates fees earned per unit of liquidity.
@@ -131,11 +133,14 @@ pub fn calculate_fee_rate_per_liquidity(
     liquidity: u128,
     time_hours: u64,
 ) -> Decimal {
-    if liquidity == 0 || time_hours == 0 {
+    let Some(liquidity) = Decimal::from_u128(liquidity) else {
+        return Decimal::ZERO;
+    };
+    if liquidity.is_zero() || time_hours == 0 {
         return Decimal::ZERO;
     }
 
-    fees_earned / Decimal::from(liquidity) / Decimal::from(time_hours)
+    fees_earned / liquidity / Decimal::from(time_hours)
 }
 
 /// Estimates fees for a position given pool volume and liquidity distribution.
@@ -157,15 +162,11 @@ pub fn estimate_position_fees_24h(
     in_range_liquidity: u128,
     time_in_range_pct: f64,
 ) -> Decimal {
-    if in_range_liquidity == 0 {
-        return Decimal::ZERO;
-    }
-
     let total_fees = pool_volume_24h * fee_rate;
-    let liquidity_share = Decimal::from(position_liquidity) / Decimal::from(in_range_liquidity);
+    let share = liquidity_share(position_liquidity, in_range_liquidity).unwrap_or(Decimal::ZERO);
     let time_factor = Decimal::from_f64(time_in_range_pct).unwrap_or(Decimal::ZERO);
 
-    total_fees * liquidity_share * time_factor
+    total_fees * share * time_factor
 }
 
 /// Calculates the effective fee tier considering protocol fees.
@@ -269,5 +270,15 @@ mod tests {
     fn test_fee_tier_from_bps() {
         assert_eq!(FeeTier::from_bps(30), Some(FeeTier::Bp30));
         assert_eq!(FeeTier::from_bps(50), None);
+    }
+
+    #[test]
+    fn huge_liquidities_do_not_panic() {
+        let share = calculate_lp_fee_share(dec!(100), u128::MAX / 2, u128::MAX);
+        assert_eq!(share.round_dp(10), dec!(50));
+        assert_eq!(
+            calculate_fee_rate_per_liquidity(dec!(1), u128::MAX, 1),
+            dec!(0)
+        );
     }
 }

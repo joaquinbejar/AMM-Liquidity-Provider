@@ -1,37 +1,52 @@
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-/// Represents the comprehensive result of a simulation run.
+/// Result of a simulation run. Amounts are in token B, the quote token.
 ///
-/// This struct aggregates various performance metrics such as final value,
-/// fees earned, impermanent loss, and risk measures like maximum drawdown
-/// and Sharpe ratio to evaluate the effectiveness of a liquidity strategy.
-/// Result of a simulation run.
+/// Losses are negative everywhere: `total_il` and `max_drawdown` are never positive.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimulationResult {
-    /// Final value of the position.
+    /// Capital at the start.
+    pub initial_value: Decimal,
+
+    /// Final value of the position, with fees.
     pub final_position_value: Decimal,
 
     /// Total fees earned.
     pub total_fees_earned: Decimal,
 
-    /// Total impermanent loss.
+    /// Total impermanent loss, never positive.
     pub total_il: Decimal,
 
-    /// Net Profit and Loss.
-    /// The Net Profit and Loss (PnL) of the strategy.
-    /// Typically calculated as `(Final Value + Fees) - Initial Value`.
+    /// Final value minus the initial capital.
     pub net_pnl: Decimal,
 
-    /// The maximum drawdown percentage experienced during the simulation.
-    /// Represents the largest observed peak-to-trough decline in portfolio value.
+    /// Largest fall from a peak, as a fraction. Never positive (-0.1 is a 10% fall).
     pub max_drawdown: Decimal,
 
-    /// The percentage of time the asset price remained within the active liquidity range.
+    /// The fraction of time the price remained within the range.
     /// A value of 1.0 represents 100%, while 0.5 represents 50%.
     pub time_in_range_percentage: Decimal,
 
-    /// The Sharpe ratio of the strategy, if sufficient data exists to calculate it.
-    /// Used to measure the risk-adjusted return.
-    pub sharpe_ratio: Option<Decimal>,
+    /// Return per year, as a fraction, without compounding.
+    pub annual_return: Decimal,
+
+    /// Volatility of the return per year. `None` if there is not enough data.
+    pub annual_volatility: Option<Decimal>,
+}
+
+impl SimulationResult {
+    /// Returns an amount as a fraction of the initial capital.
+    #[must_use]
+    pub fn per_capital(&self, amount: Decimal) -> Decimal {
+        amount
+            .checked_div(self.initial_value)
+            .unwrap_or(Decimal::ZERO)
+    }
+
+    /// Returns the annual Sharpe ratio. `None` without a volatility.
+    #[must_use]
+    pub fn sharpe_ratio(&self, risk_free_rate: Decimal) -> Option<Decimal> {
+        (self.annual_return - risk_free_rate).checked_div(self.annual_volatility?)
+    }
 }

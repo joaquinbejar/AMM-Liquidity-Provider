@@ -17,3 +17,5 @@ pub mod fee_math;
 pub mod price_impact;
 /// Price tick conversions.
 pub mod price_tick;
+/// Amounts and value of a position.
+pub mod range_position;

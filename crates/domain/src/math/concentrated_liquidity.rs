@@ -1,4 +1,4 @@
-use crate::token::TokenAmount;
+use crate::value_objects::TokenAmount;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::*;
 
@@ -23,7 +23,7 @@ pub fn get_amount0_delta(
     // delta_x = L * ( (upper - lower) / (lower * upper) )
     // using rust_decimal for precision
 
-    let liquidity_dec = Decimal::from(liquidity);
+    let liquidity_dec = Decimal::from_u128(liquidity).ok_or("Liquidity too large")?;
 
     let num = upper - lower;
     let den = lower * upper;
@@ -32,8 +32,8 @@ pub fn get_amount0_delta(
         return Err("Denominator zero");
     }
 
-    let factor = num / den;
-    let amount = liquidity_dec * factor;
+    let factor = num.checked_div(den).ok_or("Overflow")?;
+    let amount = liquidity_dec.checked_mul(factor).ok_or("Overflow")?;
 
     let amount_u128 = amount.to_u128().ok_or("Overflow converting amount")?;
     Ok(TokenAmount::from(amount_u128))
@@ -53,10 +53,10 @@ pub fn get_amount1_delta(
         (sqrt_price_b, sqrt_price_a)
     };
 
-    let liquidity_dec = Decimal::from(liquidity);
+    let liquidity_dec = Decimal::from_u128(liquidity).ok_or("Liquidity too large")?;
     let diff = upper - lower;
 
-    let amount = liquidity_dec * diff;
+    let amount = liquidity_dec.checked_mul(diff).ok_or("Overflow")?;
 
     let amount_u128 = amount.to_u128().ok_or("Overflow converting amount")?;
     Ok(TokenAmount::from(amount_u128))
@@ -77,14 +77,17 @@ pub fn get_liquidity_for_amount0(
 
     let amount0_dec = Decimal::from_str(&amount0.0.to_string()).map_err(|_| "Conversion error")?;
 
-    let num = amount0_dec * lower * upper;
+    let num = amount0_dec
+        .checked_mul(lower)
+        .and_then(|n| n.checked_mul(upper))
+        .ok_or("Overflow")?;
     let den = upper - lower;
 
     if den.is_zero() {
         return Err("Range too small");
     }
 
-    let liquidity = num / den;
+    let liquidity = num.checked_div(den).ok_or("Overflow")?;
     liquidity.to_u128().ok_or("Overflow")
 }
 
@@ -108,7 +111,7 @@ pub fn get_liquidity_for_amount1(
         return Err("Range too small");
     }
 
-    let liquidity = amount1_dec / den;
+    let liquidity = amount1_dec.checked_div(den).ok_or("Overflow")?;
     liquidity.to_u128().ok_or("Overflow")
 }
 
@@ -148,5 +151,14 @@ mod tests {
         let dy = TokenAmount::from(1000u64);
         let l2 = get_liquidity_for_amount1(dy, sqrt_p_a, sqrt_p_b).unwrap();
         assert_eq!(l2, 1000);
+    }
+
+    #[test]
+    fn huge_liquidity_is_an_error() {
+        let (a, b) = (Decimal::from(1), Decimal::from(2));
+
+        assert!(get_amount0_delta(u128::MAX, a, b).is_err());
+        assert!(get_amount1_delta(u128::MAX, a, b).is_err());
+        assert!(get_amount1_delta(1 << 95, a, Decimal::from(1_000_000)).is_err());
     }
 }

@@ -3,8 +3,9 @@
 //! Reads pool state from on-chain accounts.
 
 use super::account::decode_whirlpool;
+use super::position_reader::mint_decimals;
 use crate::rpc::RpcProvider;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use orca_whirlpools_client::Whirlpool;
 use orca_whirlpools_core::{
     FEE_RATE_DENOMINATOR, MAX_TICK_INDEX, MIN_TICK_INDEX, get_full_range_tick_indexes,
@@ -52,6 +53,21 @@ impl WhirlpoolReader {
         );
 
         Ok(state)
+    }
+
+    /// Gets the decimals of the tokens A and B of a pool.
+    ///
+    /// # Errors
+    /// Returns an error if the mint accounts cannot be read.
+    pub async fn get_decimals(&self, pool: &WhirlpoolState) -> Result<(u8, u8)> {
+        let accounts = self
+            .provider
+            .get_multiple_accounts(&[pool.token_mint_a, pool.token_mint_b])
+            .await?;
+        match accounts.as_slice() {
+            [Some(a), Some(b)] => Ok((mint_decimals(a)?, mint_decimals(b)?)),
+            _ => bail!("Token mint not found"),
+        }
     }
 
     /// Gets the current price from a pool, without adjusting for token decimals.

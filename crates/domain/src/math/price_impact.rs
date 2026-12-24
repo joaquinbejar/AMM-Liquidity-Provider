@@ -1,78 +1,75 @@
-//! Price impact estimation for swaps in CLMM pools.
+//! Price impact estimation for swaps.
 //!
-//! This module provides functions to estimate the price impact of swaps
-//! in concentrated liquidity pools, which is crucial for optimizing
-//! trade execution and understanding slippage.
+//! Price impact is how much worse the average price of a swap is than the spot
+//! price: `amount_in / (reserve_in + amount_in)`.
 
+use crate::math::range_position::sqrt;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 
-/// Estimates price impact for a swap in a constant product AMM.
-///
-/// Uses the formula: price_impact = swap_amount / (reserve + swap_amount)
+/// Estimates the price impact of a swap in a constant product pool.
 ///
 /// # Arguments
-/// * `swap_amount` - Amount being swapped
-/// * `reserve` - Reserve of the token being swapped into
+/// * `amount_in` - Amount being sold, after fees
+/// * `reserve_in` - Reserve of the token being sold
 ///
 /// # Returns
 /// Price impact as a decimal (e.g., 0.01 = 1%)
 #[must_use]
-pub fn estimate_price_impact_constant_product(swap_amount: Decimal, reserve: Decimal) -> Decimal {
-    if reserve.is_zero() {
+pub fn estimate_price_impact_constant_product(amount_in: Decimal, reserve_in: Decimal) -> Decimal {
+    if reserve_in <= Decimal::ZERO {
         return Decimal::ONE; // 100% impact if no liquidity
     }
-
-    swap_amount / (reserve + swap_amount)
+    if amount_in <= Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+    reserve_in
+        .checked_add(amount_in)
+        .map_or(Decimal::ONE, |total| amount_in / total)
 }
 
-/// Estimates price impact for a swap in a concentrated liquidity pool.
+/// Virtual reserve of the token being sold: L / sqrt(P) for token A, L * sqrt(P) for token B.
+fn virtual_reserve(liquidity: u128, price: Decimal, a_to_b: bool) -> Option<Decimal> {
+    let liquidity = Decimal::from_u128(liquidity)?;
+    let sqrt_price = sqrt(price)?;
+    if a_to_b {
+        liquidity.checked_div(sqrt_price)
+    } else {
+        liquidity.checked_mul(sqrt_price)
+    }
+}
+
+/// Estimates the price impact of a swap in a concentrated liquidity pool.
 ///
-/// In CLMM, price impact depends on the liquidity distribution across ticks.
-/// This simplified model assumes uniform liquidity in the current tick range.
+/// It is exact while the swap does not leave the range of the active liquidity,
+/// and a lower bound if the liquidity decreases beyond it.
 ///
 /// # Arguments
-/// * `swap_amount` - Amount being swapped (in token terms)
-/// * `liquidity` - Active liquidity in the current tick range
-/// * `sqrt_price` - Current sqrt price (Q64.64 format as f64)
+/// * `amount_in` - Raw amount being sold
+/// * `liquidity` - Active liquidity of the pool
+/// * `price` - Current raw price (raw token B per raw token A)
 /// * `fee_rate` - Fee rate as decimal (e.g., 0.003)
+/// * `a_to_b` - True if token A is sold
 ///
 /// # Returns
-/// Estimated price impact as a decimal
+/// Estimated price impact as a decimal, 1 if there is no liquidity
 #[must_use]
 pub fn estimate_price_impact_clmm(
-    swap_amount: Decimal,
+    amount_in: Decimal,
     liquidity: u128,
-    sqrt_price: f64,
+    price: Decimal,
     fee_rate: Decimal,
+    a_to_b: bool,
 ) -> Decimal {
-    if liquidity == 0 || sqrt_price <= 0.0 {
-        return Decimal::ONE;
+    match virtual_reserve(liquidity, price, a_to_b) {
+        Some(reserve) => {
+            estimate_price_impact_constant_product(amount_in * (Decimal::ONE - fee_rate), reserve)
+        }
+        None => Decimal::ONE,
     }
-
-    // Effective swap amount after fees
-    let effective_amount = swap_amount * (Decimal::ONE - fee_rate);
-
-    // Approximate virtual reserves from liquidity and sqrt_price
-    // For a CLMM: x = L / sqrt(P), y = L * sqrt(P)
-    let liquidity_dec = Decimal::from(liquidity);
-    let sqrt_price_dec = Decimal::from_f64(sqrt_price).unwrap_or(Decimal::ONE);
-
-    if sqrt_price_dec.is_zero() {
-        return Decimal::ONE;
-    }
-
-    let virtual_reserve = liquidity_dec / sqrt_price_dec;
-
-    if virtual_reserve.is_zero() {
-        return Decimal::ONE;
-    }
-
-    // Price impact approximation
-    effective_amount / (virtual_reserve + effective_amount)
 }
 
-/// Calculates the execution price for a swap given price impact.
+/// Calculates the average execution price of a swap given its price impact.
 ///
 /// # Arguments
 /// * `spot_price` - Current spot price
@@ -87,10 +84,12 @@ pub fn calculate_execution_price(
     price_impact: Decimal,
     is_buy: bool,
 ) -> Decimal {
+    let factor = Decimal::ONE - price_impact;
     if is_buy {
-        spot_price * (Decimal::ONE + price_impact)
+        // The impact is on what is received, so the price paid is its inverse
+        spot_price.checked_div(factor).unwrap_or(Decimal::MAX)
     } else {
-        spot_price * (Decimal::ONE - price_impact)
+        spot_price * factor
     }
 }
 
@@ -101,7 +100,7 @@ pub fn calculate_execution_price(
 /// * `execution_price` - Actual execution price
 ///
 /// # Returns
-/// Slippage as a decimal (positive means worse execution)
+/// Distance to the spot price as a decimal
 #[must_use]
 pub fn calculate_slippage(spot_price: Decimal, execution_price: Decimal) -> Decimal {
     if spot_price.is_zero() {
@@ -111,109 +110,31 @@ pub fn calculate_slippage(spot_price: Decimal, execution_price: Decimal) -> Deci
     ((execution_price - spot_price) / spot_price).abs()
 }
 
-/// Estimates the maximum swap size for a given maximum price impact.
+/// Estimates the maximum swap for a given price impact, before fees.
 ///
 /// # Arguments
 /// * `max_impact` - Maximum acceptable price impact (e.g., 0.01 = 1%)
-/// * `liquidity` - Active liquidity
-/// * `sqrt_price` - Current sqrt price
+/// * `liquidity` - Active liquidity of the pool
+/// * `price` - Current raw price
+/// * `a_to_b` - True if token A is sold
 ///
 /// # Returns
-/// Maximum swap amount to stay within impact limit
+/// Maximum raw amount to sell
 #[must_use]
 pub fn estimate_max_swap_for_impact(
     max_impact: Decimal,
     liquidity: u128,
-    sqrt_price: f64,
+    price: Decimal,
+    a_to_b: bool,
 ) -> Decimal {
-    if liquidity == 0 || sqrt_price <= 0.0 || max_impact >= Decimal::ONE {
+    if max_impact <= Decimal::ZERO || max_impact >= Decimal::ONE {
         return Decimal::ZERO;
     }
-
-    let liquidity_dec = Decimal::from(liquidity);
-    let sqrt_price_dec = Decimal::from_f64(sqrt_price).unwrap_or(Decimal::ONE);
-
-    if sqrt_price_dec.is_zero() {
-        return Decimal::ZERO;
-    }
-
-    let virtual_reserve = liquidity_dec / sqrt_price_dec;
 
     // From: impact = amount / (reserve + amount)
-    // Solving for amount: amount = impact * reserve / (1 - impact)
-    let denominator = Decimal::ONE - max_impact;
-    if denominator.is_zero() {
-        return Decimal::ZERO;
-    }
-
-    max_impact * virtual_reserve / denominator
-}
-
-/// Estimates price impact across multiple tick ranges.
-///
-/// This is a more accurate model for large swaps that cross tick boundaries.
-///
-/// # Arguments
-/// * `swap_amount` - Total amount to swap
-/// * `tick_liquidities` - Vector of (tick, liquidity) pairs in order
-/// * `current_sqrt_price` - Current sqrt price
-/// * `tick_spacing` - Tick spacing for the pool
-///
-/// # Returns
-/// Total price impact considering tick crossings
-#[must_use]
-pub fn estimate_price_impact_multi_tick(
-    swap_amount: Decimal,
-    tick_liquidities: &[(i32, u128)],
-    current_sqrt_price: f64,
-    tick_spacing: i32,
-) -> Decimal {
-    if tick_liquidities.is_empty() || swap_amount.is_zero() {
-        return Decimal::ZERO;
-    }
-
-    let mut remaining_amount = swap_amount;
-    let mut total_impact = Decimal::ZERO;
-    let mut current_price =
-        Decimal::from_f64(current_sqrt_price * current_sqrt_price).unwrap_or(Decimal::ONE);
-
-    for (tick, liquidity) in tick_liquidities {
-        if remaining_amount.is_zero() {
-            break;
-        }
-
-        if *liquidity == 0 {
-            continue;
-        }
-
-        // Calculate how much can be swapped in this tick range
-        let tick_range_size = Decimal::from_f64(
-            (1.0001_f64.powi(tick_spacing) - 1.0) * current_sqrt_price * current_sqrt_price,
-        )
-        .unwrap_or(Decimal::ZERO);
-
-        let liquidity_dec = Decimal::from(*liquidity);
-        let max_in_tick = liquidity_dec * tick_range_size / current_price;
-
-        let amount_in_tick = remaining_amount.min(max_in_tick);
-        let tick_impact = if liquidity_dec.is_zero() {
-            Decimal::ZERO
-        } else {
-            amount_in_tick / liquidity_dec
-        };
-
-        // Weight impact by proportion of swap
-        let weight = amount_in_tick / swap_amount;
-        total_impact += tick_impact * weight;
-
-        remaining_amount -= amount_in_tick;
-
-        // Update price for next tick (simplified)
-        let price_change = 1.0001_f64.powi(*tick);
-        current_price = Decimal::from_f64(price_change).unwrap_or(current_price);
-    }
-
-    total_impact
+    virtual_reserve(liquidity, price, a_to_b)
+        .and_then(|reserve| (max_impact / (Decimal::ONE - max_impact)).checked_mul(reserve))
+        .unwrap_or(Decimal::ZERO)
 }
 
 #[cfg(test)]
@@ -222,83 +143,60 @@ mod tests {
     use rust_decimal_macros::dec;
 
     #[test]
-    fn test_price_impact_constant_product() {
-        // Swapping 100 into a pool with 10000 reserve
-        let impact = estimate_price_impact_constant_product(dec!(100), dec!(10000));
-        // Expected: 100 / (10000 + 100) = 0.0099...
-        assert!(impact > dec!(0.009) && impact < dec!(0.01));
+    fn impact_matches_the_real_output_of_the_pool() {
+        // Reserves 1000 A and 4000 B, spot price 4. Selling 250 A gives 800 B: price 3.2
+        let impact = estimate_price_impact_constant_product(dec!(250), dec!(1000));
+
+        assert_eq!(impact, dec!(0.2));
+        assert_eq!(calculate_execution_price(dec!(4), impact, false), dec!(3.2));
     }
 
     #[test]
-    fn test_price_impact_constant_product_zero_reserve() {
-        let impact = estimate_price_impact_constant_product(dec!(100), Decimal::ZERO);
-        assert_eq!(impact, Decimal::ONE);
+    fn buying_matches_the_real_output_of_the_pool() {
+        // Selling 1000 B gives 200 A: price 5
+        let impact = estimate_price_impact_constant_product(dec!(1000), dec!(4000));
+
+        assert_eq!(impact, dec!(0.2));
+        assert_eq!(calculate_execution_price(dec!(4), impact, true), dec!(5));
     }
 
     #[test]
-    fn test_price_impact_clmm() {
-        let swap_amount = dec!(1000);
-        let liquidity = 1_000_000_u128;
-        let sqrt_price = 100.0; // sqrt(10000) = 100
-        let fee_rate = dec!(0.003);
+    fn clmm_uses_the_reserve_of_the_token_sold() {
+        // L = 2000 at price 4 is the same pool: 1000 A and 4000 B
+        let sell_a = estimate_price_impact_clmm(dec!(250), 2000, dec!(4), dec!(0), true);
+        let sell_b = estimate_price_impact_clmm(dec!(1000), 2000, dec!(4), dec!(0), false);
 
-        let impact = estimate_price_impact_clmm(swap_amount, liquidity, sqrt_price, fee_rate);
-
-        // Should be a small positive number
-        assert!(impact > Decimal::ZERO);
-        assert!(impact < dec!(0.1)); // Less than 10%
+        assert_eq!((sell_a, sell_b), (dec!(0.2), dec!(0.2)));
     }
 
     #[test]
-    fn test_price_impact_clmm_zero_liquidity() {
-        let impact = estimate_price_impact_clmm(dec!(1000), 0, 100.0, dec!(0.003));
-        assert_eq!(impact, Decimal::ONE);
+    fn max_swap_is_the_inverse_of_the_impact() {
+        for a_to_b in [true, false] {
+            let amount = estimate_max_swap_for_impact(dec!(0.2), 2000, dec!(4), a_to_b);
+            let impact = estimate_price_impact_clmm(amount, 2000, dec!(4), dec!(0), a_to_b);
+            assert_eq!(impact, dec!(0.2));
+        }
     }
 
     #[test]
-    fn test_calculate_execution_price_buy() {
-        let spot = dec!(100);
-        let impact = dec!(0.01); // 1%
-
-        let exec_price = calculate_execution_price(spot, impact, true);
-        assert_eq!(exec_price, dec!(101));
-    }
-
-    #[test]
-    fn test_calculate_execution_price_sell() {
-        let spot = dec!(100);
-        let impact = dec!(0.01); // 1%
-
-        let exec_price = calculate_execution_price(spot, impact, false);
-        assert_eq!(exec_price, dec!(99));
+    fn extreme_values_do_not_panic() {
+        let impact = |liquidity| {
+            estimate_price_impact_clmm(dec!(1000), liquidity, dec!(4), dec!(0.003), true)
+        };
+        assert_eq!(impact(0), dec!(1));
+        assert_eq!(impact(u128::MAX), dec!(1));
+        assert_eq!(
+            estimate_price_impact_constant_product(Decimal::MAX, Decimal::MAX),
+            dec!(1)
+        );
+        assert_eq!(
+            calculate_execution_price(dec!(4), dec!(1), true),
+            Decimal::MAX
+        );
     }
 
     #[test]
     fn test_calculate_slippage() {
-        let spot = dec!(100);
-        let exec = dec!(101);
-
-        let slippage = calculate_slippage(spot, exec);
-        assert_eq!(slippage, dec!(0.01));
-    }
-
-    #[test]
-    fn test_estimate_max_swap_for_impact() {
-        let max_impact = dec!(0.01); // 1%
-        let liquidity = 1_000_000_u128;
-        let sqrt_price = 100.0;
-
-        let max_swap = estimate_max_swap_for_impact(max_impact, liquidity, sqrt_price);
-
-        // Verify the impact of this swap is approximately the max
-        let actual_impact =
-            estimate_price_impact_clmm(max_swap, liquidity, sqrt_price, Decimal::ZERO);
-        assert!((actual_impact - max_impact).abs() < dec!(0.001));
-    }
-
-    #[test]
-    fn test_estimate_max_swap_zero_liquidity() {
-        let max_swap = estimate_max_swap_for_impact(dec!(0.01), 0, 100.0);
-        assert_eq!(max_swap, Decimal::ZERO);
+        assert_eq!(calculate_slippage(dec!(100), dec!(101)), dec!(0.01));
     }
 }

@@ -9,7 +9,7 @@
 //! ```
 
 // Engine
-pub use crate::engine::SimulationEngine;
+pub use crate::engine::{SimulationError, SimulationOutcome, simulate};
 
 // Events
 pub use crate::event::{EventData, EventLog, SimulationEvent, SimulationEventType};
@@ -18,23 +18,13 @@ pub use crate::event::{EventData, EventLog, SimulationEvent, SimulationEventType
 pub use crate::liquidity::{ConstantLiquidity, LiquidityModel};
 
 // Monte Carlo
-pub use crate::monte_carlo::{AggregateResult, MonteCarloRunner};
+pub use crate::monte_carlo::{AggregateResult, MonteCarlo};
 
-// Position simulator
-pub use crate::position_simulator::{PositionSimulationResult, simulate_position};
+// Price paths
+pub use crate::price_path::GeometricBrownianMotion;
 
-// Position tracking
-pub use crate::position_tracker::{PositionSnapshot, PositionTracker, TrackerSummary};
-
-// Price path generators
-pub use crate::price_path::{
-    DeterministicPricePath, GeometricBrownianMotion, HistoricalPricePath, PricePathGenerator,
-};
-
-// State management
-pub use crate::state::{
-    PoolState, PositionState, SimulationConfig, SimulationState, SimulationSummary,
-};
+// Configuration and results
+pub use crate::state::{SimulationConfig, SimulationSummary};
 
 // Strategies
 pub use crate::strategies::{
@@ -42,8 +32,5 @@ pub use crate::strategies::{
     StaticRange, StrategyContext, ThresholdRebalance,
 };
 
-// Strategy simulator
-pub use crate::strategy_simulator::{StrategySimulationResult, simulate_with_strategy};
-
 // Volume models
-pub use crate::volume::{ConstantVolume, VolumeModel};
+pub use crate::volume::{ConstantVolume, HistoricalVolume, VolumeModel};

@@ -1,4 +1,5 @@
-use crate::math::concentrated_liquidity;
+use crate::math::range_position::{RangePosition, value_of};
+use crate::value_objects::{price::Price, price_range::PriceRange};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::*;
 
@@ -41,94 +42,32 @@ pub fn calculate_il_constant_product(
 }
 
 /// Calculates Impermanent Loss for a concentrated liquidity position.
-/// This compares the value of the LP position at current_price vs holding the initial assets.
+///
+/// Compares the position at `current_price` with holding the tokens it had at
+/// `entry_price`. The result is a fraction, never positive (-0.05 is a 5% loss).
+///
+/// # Errors
+/// Returns an error if the prices or the range are not valid.
 pub fn calculate_il_concentrated(
     entry_price: Decimal,
     current_price: Decimal,
     price_lower: Decimal,
     price_upper: Decimal,
 ) -> Result<Decimal, &'static str> {
-    if entry_price.is_zero() || price_lower.is_zero() || price_upper.is_zero() {
-        return Err("Prices must be non-zero");
+    if entry_price <= Decimal::ZERO {
+        return Err("Entry price must be positive");
     }
-    if price_lower >= price_upper {
-        return Err("Invalid range");
-    }
+    let range = PriceRange::new(Price::new(price_lower), Price::new(price_upper));
+    let position = RangePosition::new(&range, Decimal::ONE)?;
 
-    // Arbitrary liquidity to simulate amounts.
-    // Using a large number to avoid small number precision issues with integer TokenAmount.
-    let liquidity = 1_000_000_000_000_000_000u128; // 1e18
-
-    let sqrt = |p: Decimal| -> Result<Decimal, &'static str> {
-        let f = p.to_f64().ok_or("Overflow")?;
-        Decimal::from_f64(f.sqrt()).ok_or("Overflow")
-    };
-
-    let sqrt_entry = sqrt(entry_price)?;
-    let sqrt_curr = sqrt(current_price)?;
-    let sqrt_lower = sqrt(price_lower)?;
-    let sqrt_upper = sqrt(price_upper)?;
-
-    // 1. Calculate Initial Amounts (Held)
-    // We need to know "active price" at entry to determine amounts.
-    // If entry < lower, all X. If entry > upper, all Y. If in range, mix.
-    // However, for IL calculation, we assume the position was created *at* entry_price.
-    // So we use the standard liquidity formulas with entry_price as the "current" price for initial state.
-
-    // BUT wait: get_amount functions take a range.
-    // For amount0: range is [max(current, lower), upper]? No.
-    // Uniswap logic:
-    // if P < lower: amounts are determined by range [lower, upper] assuming P is below. All X.
-    // actually, standard delta formulas work if we pass the range correctly.
-
-    // Let's use a helper to get amounts at a specific price P for range [Lower, Upper]
-    let get_amounts = |p_sqrt: Decimal| -> Result<(Decimal, Decimal), &'static str> {
-        let mut amt0 = Decimal::ZERO;
-        let mut amt1 = Decimal::ZERO;
-
-        // If P < Lower: Price is below range. Position is all Token0 (X).
-        // Effectively P_current = Lower for the purpose of logic? No.
-        // Standard logic:
-        // Liquidity is active only in [Lower, Upper].
-        // If P < Lower: The curve segment is "above" us. We hold amount0 required to cross [Lower, Upper].
-        // i.e., we are full in X.
-
-        if p_sqrt < sqrt_lower {
-            // Full range crossing for X
-            let a0 = concentrated_liquidity::get_amount0_delta(liquidity, sqrt_lower, sqrt_upper)?;
-            amt0 = Decimal::from_str(&a0.0.to_string()).unwrap();
-        } else if p_sqrt >= sqrt_upper {
-            // Price > Upper. Position is all Token1 (Y).
-            let a1 = concentrated_liquidity::get_amount1_delta(liquidity, sqrt_lower, sqrt_upper)?;
-            amt1 = Decimal::from_str(&a1.0.to_string()).unwrap();
-        } else {
-            // In range.
-            // X part: from P to Upper
-            let a0 = concentrated_liquidity::get_amount0_delta(liquidity, p_sqrt, sqrt_upper)?;
-            amt0 = Decimal::from_str(&a0.0.to_string()).unwrap();
-            // Y part: from Lower to P
-            let a1 = concentrated_liquidity::get_amount1_delta(liquidity, sqrt_lower, p_sqrt)?;
-            amt1 = Decimal::from_str(&a1.0.to_string()).unwrap();
-        }
-        Ok((amt0, amt1))
-    };
-
-    let (x0, y0) = get_amounts(sqrt_entry)?;
-    let (x1, y1) = get_amounts(sqrt_curr)?;
-
-    // Value Held: The initial bundle (x0, y0) valued at current_price
-    let value_held = x0 * current_price + y0;
-
-    // Value LP: The current bundle (x1, y1) valued at current_price
-    let value_lp = x1 * current_price + y1;
-
-    if value_held.is_zero() {
-        // If we held nothing, no loss/gain reference. (Should not happen with non-zero liq)
+    let held = value_of(position.amounts(entry_price)?, current_price)?;
+    let value = position.value(current_price)?;
+    if held.is_zero() {
         return Ok(Decimal::ZERO);
     }
 
-    let il = (value_lp - value_held) / value_held;
-    Ok(il)
+    // The minimum only removes rounding dust
+    Ok((value / held - Decimal::ONE).min(Decimal::ZERO))
 }
 
 #[cfg(test)]
@@ -159,19 +98,24 @@ mod tests {
         let il = calculate_il_concentrated(entry, curr, lower, upper).unwrap();
         assert!(il.abs() < Decimal::from_f64(0.000001).unwrap());
 
-        // Price moves to 105. Held: (x0, y0) at 105. LP: (x1, y1) at 105.
-        // Since 105 is in range, we sold some X for Y (or vice versa) compared to held?
-        // Actually, as price goes up, we sell X for Y.
-        // Held (Hodl) would keep X. LP sold X.
-        // Since Price went UP, Y is worth "less" relative to X? No, Price is Y/X.
-        // Price Up -> X is more valuable in terms of Y? No.
-        // Price = Y / X. (How much Y for 1 X).
-        // If Price Up -> 1 X is worth MORE Y.
-        // LP sells X as price goes up. So LP holds LESS of the appreciating asset (X).
-        // Thus LP Value < Held Value. IL should be negative.
-
+        // A price rise sells token A on the way, so the position is worth less than holding
         let curr_up = Decimal::from(105);
         let il_up = calculate_il_concentrated(entry, curr_up, lower, upper).unwrap();
         assert!(il_up < Decimal::ZERO);
+    }
+
+    #[test]
+    fn il_matches_a_hand_calculation_and_is_never_positive() {
+        let d = Decimal::from;
+        // sqrt: lower 8, entry 10, upper 12.5. Held: 0.02 A and 2 B per unit of liquidity.
+        // At 50: value 0.045 * 50 = 2.25, held 0.02 * 50 + 2 = 3
+        let upper = Decimal::new(15625, 2);
+        let il = calculate_il_concentrated(d(100), d(50), d(64), upper).unwrap();
+        assert_eq!(il.round_dp(20), Decimal::new(-25, 2));
+
+        for price in 1..400 {
+            let il = calculate_il_concentrated(d(100), d(price), d(64), upper).unwrap();
+            assert!(il <= Decimal::ZERO, "IL at {price}: {il}");
+        }
     }
 }

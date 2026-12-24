@@ -957,12 +957,11 @@ dependencies = [
  "clmm-lp-data",
  "clmm-lp-domain",
  "clmm-lp-optimization",
+ "clmm-lp-protocols",
  "clmm-lp-simulation",
  "dirs",
  "dotenv",
  "prettytable-rs",
- "primitive-types",
- "rand 0.10.5",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
@@ -970,7 +969,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -1035,10 +1033,8 @@ version = "0.3.0"
 dependencies = [
  "clmm-lp-domain",
  "clmm-lp-simulation",
- "primitive-types",
  "rust_decimal",
- "serde",
- "uuid",
+ "rust_decimal_macros",
 ]
 
 [[package]]
@@ -1063,12 +1059,11 @@ name = "clmm-lp-simulation"
 version = "0.3.0"
 dependencies = [
  "clmm-lp-domain",
- "primitive-types",
  "rand 0.10.5",
  "rand_distr",
  "rust_decimal",
  "rust_decimal_macros",
- "uuid",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
