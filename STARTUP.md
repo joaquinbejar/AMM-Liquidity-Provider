@@ -53,6 +53,9 @@ Edit `.env` with your values. At minimum, configure:
 # Required for data fetching
 BIRDEYE_API_KEY=your_birdeye_api_key
 
+# Required to start the API (generate the key with: openssl rand -hex 32)
+API_KEYS=<key>:execute
+
 # Required for database
 DATABASE_URL=postgres://clmm_user:clmm_password@localhost:5432/clmm_lp
 
@@ -140,13 +143,15 @@ curl http://localhost:8080/api/v1/health
 
 Expected response:
 ```json
-{"status":"healthy","version":"0.2.0"}
+{"status":"healthy","version":"0.3.0"}
 ```
 
 **Available endpoints:**
 - REST API: `http://localhost:8080/api/v1`
 - Swagger UI: `http://localhost:8080/docs`
-- WebSocket: `ws://localhost:8080/ws`
+- WebSocket: `ws://localhost:8080/api/v1/ws/positions` and `/api/v1/ws/alerts`
+
+Everything except the health probes requires the key: send it as `X-API-Key`, or save it in the Settings page of the dashboard.
 
 ### Step 6: Start the Web Dashboard
 

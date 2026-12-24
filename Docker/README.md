@@ -137,7 +137,7 @@ Default resource limits (configurable in docker-compose.yml):
 
 ## Security Notes
 
-1. **Change default passwords** in production
+1. **Set `POSTGRES_PASSWORD` and `API_KEYS` or `JWT_SECRET`**: there are no defaults, and the stack does not start without them
 2. **Use secrets management** for sensitive values
 3. **Enable TLS** for external access
 4. **Restrict network access** to necessary ports only

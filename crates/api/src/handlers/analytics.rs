@@ -87,7 +87,8 @@ pub async fn get_portfolio_analytics(
     request_body = SimulationRequest,
     responses(
         (status = 200, description = "Simulation results", body = SimulationResponse),
-        (status = 400, description = "Invalid request")
+        (status = 400, description = "Invalid request"),
+        (status = 501, description = "Not implemented")
     )
 )]
 pub async fn run_simulation(
@@ -107,23 +108,5 @@ pub async fn run_simulation(
         ));
     }
 
-    // TODO: Implement actual simulation using clmm_lp_simulation
-    // For now, return placeholder response
-
-    let response = SimulationResponse {
-        id: uuid::Uuid::new_v4().to_string(),
-        pool_address: request.pool_address,
-        tick_lower: request.tick_lower,
-        tick_upper: request.tick_upper,
-        initial_capital_usd: request.initial_capital_usd,
-        final_value_usd: request.initial_capital_usd, // Placeholder
-        total_return_pct: Decimal::ZERO,
-        fee_earnings_pct: Decimal::ZERO,
-        il_pct: Decimal::ZERO,
-        sharpe_ratio: Decimal::ZERO,
-        max_drawdown_pct: Decimal::ZERO,
-        rebalance_count: 0,
-    };
-
-    Ok(Json(response))
+    Err(ApiError::not_implemented("Simulation through the API"))
 }

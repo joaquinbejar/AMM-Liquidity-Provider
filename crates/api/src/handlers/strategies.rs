@@ -270,6 +270,11 @@ pub async fn delete_strategy(
         return Err(ApiError::not_found("Strategy not found"));
     }
 
+    // A deleted strategy must not keep running
+    if let Some(executor) = state.executors.write().await.remove(&id) {
+        executor.read().await.stop();
+    }
+
     info!(id = %id, "Strategy deleted");
 
     Ok(Json(MessageResponse::new("Strategy deleted")))
@@ -311,10 +316,12 @@ pub async fn start_strategy(
     };
 
     // Parse configuration
-    let dry_run = strategy_config
-        .get("dry_run")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    // The server wide dry run always wins over the strategy setting
+    let dry_run = state.dry_run
+        || strategy_config
+            .get("dry_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
 
     let auto_execute = strategy_config
         .get("auto_execute")

@@ -5,7 +5,7 @@ use crate::models::{
     CircuitBreakerStatus, ComponentHealth, HealthResponse, MetricsResponse, ServiceStatus,
 };
 use crate::state::AppState;
-use axum::{Json, extract::State};
+use axum::{Json, extract::State, http::StatusCode};
 use clmm_lp_execution::prelude::CircuitState;
 use std::time::Instant;
 
@@ -106,12 +106,14 @@ pub async fn liveness() -> &'static str {
         (status = 503, description = "Service is not ready")
     )
 )]
-pub async fn readiness(State(state): State<AppState>) -> Result<&'static str, &'static str> {
+pub async fn readiness(
+    State(state): State<AppState>,
+) -> Result<&'static str, (StatusCode, &'static str)> {
     // Check if RPC is available
     if state.provider.get_slot().await.is_ok() {
         Ok("OK")
     } else {
-        Err("NOT READY")
+        Err((StatusCode::SERVICE_UNAVAILABLE, "NOT READY"))
     }
 }
 

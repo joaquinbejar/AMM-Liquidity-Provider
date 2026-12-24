@@ -20,6 +20,9 @@ pub use crate::emergency::{
     EmergencyExitManager, ExitResult, ExitStatus,
 };
 
+// Errors
+pub use crate::error::ExecutionError;
+
 // Lifecycle
 pub use crate::lifecycle::{
     AggregateStats, CloseReason, EventData, FeesCollectedData, LifecycleEvent, LifecycleEventType,

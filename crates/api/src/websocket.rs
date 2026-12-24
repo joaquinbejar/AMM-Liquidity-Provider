@@ -1,5 +1,6 @@
 //! WebSocket handlers for real-time updates.
 
+use crate::auth::WS_PROTOCOL;
 use crate::state::AppState;
 use axum::{
     extract::{
@@ -13,7 +14,8 @@ use tracing::{debug, error, info};
 
 /// WebSocket handler for position updates.
 pub async fn positions_ws(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
-    ws.on_upgrade(|socket| handle_positions_ws(socket, state))
+    ws.protocols([WS_PROTOCOL])
+        .on_upgrade(|socket| handle_positions_ws(socket, state))
 }
 
 /// Handles position WebSocket connection.
@@ -67,7 +69,8 @@ async fn handle_positions_ws(socket: WebSocket, state: AppState) {
 
 /// WebSocket handler for alert updates.
 pub async fn alerts_ws(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
-    ws.on_upgrade(|socket| handle_alerts_ws(socket, state))
+    ws.protocols([WS_PROTOCOL])
+        .on_upgrade(|socket| handle_alerts_ws(socket, state))
 }
 
 /// Handles alerts WebSocket connection.

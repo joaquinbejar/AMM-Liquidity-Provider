@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::Duration;
 use tracing::{error, info};
 
 /// Trait for alert notification channels.
@@ -65,10 +66,9 @@ impl Notifier for FileNotifier {
 
 /// Webhook notifier - sends alerts to an HTTP endpoint.
 pub struct WebhookNotifier {
-    /// Webhook URL.
+    /// Webhook URL. It usually embeds a secret token: never log it.
     url: String,
     /// HTTP client.
-    #[allow(dead_code)]
     client: reqwest::Client,
 }
 
@@ -91,16 +91,17 @@ impl Notifier for WebhookNotifier {
             "alert": alert,
         });
 
-        // Note: In a real implementation, we would use the client to send
-        // For now, just log the attempt
-        info!(
-            url = %self.url,
-            alert_id = %alert.id,
-            "Would send webhook notification"
-        );
+        // reqwest errors include the URL, so strip it before propagating them
+        self.client
+            .post(&self.url)
+            .timeout(Duration::from_secs(10))
+            .json(&payload)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(reqwest::Error::without_url)?;
 
-        // Placeholder for actual HTTP request
-        let _ = payload;
+        info!(alert_id = %alert.id, "Webhook notification sent");
 
         Ok(())
     }
@@ -162,5 +163,15 @@ mod tests {
 
         let result = notifier.notify(&alert).await;
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn webhook_failure_is_reported_without_leaking_the_url() {
+        let notifier = WebhookNotifier::new("http://127.0.0.1:1/secret-token");
+        let alert = Alert::new(AlertLevel::Info, AlertType::RangeEntry, "Test alert");
+
+        let err = notifier.notify(&alert).await.unwrap_err();
+
+        assert!(!format!("{err:?}").contains("secret-token"));
     }
 }

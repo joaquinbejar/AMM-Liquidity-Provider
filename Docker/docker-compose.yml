@@ -14,7 +14,7 @@ services:
     image: postgres:18
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-clmm_user}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-clmm_password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB:-clmm_lp}
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -52,10 +52,13 @@ services:
       context: ..
       dockerfile: Docker/api.Dockerfile
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-clmm_user}:${POSTGRES_PASSWORD:-clmm_password}@postgres:5432/${POSTGRES_DB:-clmm_lp}
+      DATABASE_URL: postgres://${POSTGRES_USER:-clmm_user}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-clmm_lp}
       SOLANA_RPC_URL: ${SOLANA_RPC_URL:-https://api.mainnet-beta.solana.com}
       BIRDEYE_API_KEY: ${BIRDEYE_API_KEY:-}
-      JWT_SECRET: ${JWT_SECRET:-change-this-in-production}
+      # The API does not start unless one of these two is set
+      JWT_SECRET: ${JWT_SECRET:-}
+      API_KEYS: ${API_KEYS:-}
+      DRY_RUN: ${DRY_RUN:-true}
       API_HOST: 0.0.0.0
       API_PORT: 8080
       RUST_LOG: ${RUST_LOG:-info}
@@ -143,7 +146,7 @@ services:
       context: ..
       dockerfile: Docker/cli.Dockerfile
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-clmm_user}:${POSTGRES_PASSWORD:-clmm_password}@postgres:5432/${POSTGRES_DB:-clmm_lp}
+      DATABASE_URL: postgres://${POSTGRES_USER:-clmm_user}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-clmm_lp}
       SOLANA_RPC_URL: ${SOLANA_RPC_URL:-https://api.mainnet-beta.solana.com}
       BIRDEYE_API_KEY: ${BIRDEYE_API_KEY:-}
       RUST_LOG: ${RUST_LOG:-info}

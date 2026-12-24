@@ -5,16 +5,15 @@ use crate::models::{
     ListPositionsResponse, MessageResponse, OpenPositionRequest, PnLResponse, PositionResponse,
     PositionStatus, RebalanceRequest,
 };
-use crate::state::{AlertUpdate, AppState, PositionUpdate};
+use crate::state::{AppState, PositionUpdate};
 use axum::{
     Json,
     extract::{Path, State},
 };
-use clmm_lp_execution::prelude::{RebalanceData, RebalanceReason};
 use clmm_lp_protocols::prelude::WhirlpoolReader;
 use solana_sdk::pubkey::Pubkey;
 use std::str::FromStr;
-use tracing::{info, warn};
+use tracing::info;
 
 /// List all positions.
 #[utoipa::path(
@@ -129,8 +128,9 @@ pub async fn get_position(
     tag = "Positions",
     request_body = OpenPositionRequest,
     responses(
-        (status = 201, description = "Position opened", body = PositionResponse),
-        (status = 400, description = "Invalid request")
+        (status = 200, description = "Dry run result", body = MessageResponse),
+        (status = 400, description = "Invalid request"),
+        (status = 501, description = "Not implemented outside dry run")
     )
 )]
 pub async fn open_position(
@@ -176,11 +176,7 @@ pub async fn open_position(
         ))));
     }
 
-    // Actual execution requires wallet configuration
-    warn!("Position opening requires wallet configuration");
-    Ok(Json(MessageResponse::new(
-        "Position opening requires wallet configuration. Set up wallet first.",
-    )))
+    Err(ApiError::not_implemented("Opening positions on-chain"))
 }
 
 /// Close a position.
@@ -193,7 +189,8 @@ pub async fn open_position(
     ),
     responses(
         (status = 200, description = "Position closed", body = MessageResponse),
-        (status = 404, description = "Position not found")
+        (status = 404, description = "Position not found"),
+        (status = 501, description = "Not implemented outside dry run")
     )
 )]
 pub async fn close_position(
@@ -232,11 +229,7 @@ pub async fn close_position(
         ))));
     }
 
-    // Actual execution requires wallet configuration
-    warn!("Position closing requires wallet configuration");
-    Ok(Json(MessageResponse::new(
-        "Position closing requires wallet configuration. Set up wallet first.",
-    )))
+    Err(ApiError::not_implemented("Closing positions on-chain"))
 }
 
 /// Collect fees from a position.
@@ -249,7 +242,8 @@ pub async fn close_position(
     ),
     responses(
         (status = 200, description = "Fees collected", body = MessageResponse),
-        (status = 404, description = "Position not found")
+        (status = 404, description = "Position not found"),
+        (status = 501, description = "Not implemented outside dry run")
     )
 )]
 pub async fn collect_fees(
@@ -289,11 +283,7 @@ pub async fn collect_fees(
         ))));
     }
 
-    // Actual execution requires wallet configuration
-    warn!("Fee collection requires wallet configuration");
-    Ok(Json(MessageResponse::new(
-        "Fee collection requires wallet configuration. Set up wallet first.",
-    )))
+    Err(ApiError::not_implemented("Collecting fees on-chain"))
 }
 
 /// Rebalance a position.
@@ -307,7 +297,8 @@ pub async fn collect_fees(
     request_body = RebalanceRequest,
     responses(
         (status = 200, description = "Position rebalanced", body = MessageResponse),
-        (status = 404, description = "Position not found")
+        (status = 404, description = "Position not found"),
+        (status = 501, description = "Not implemented outside dry run")
     )
 )]
 pub async fn rebalance_position(
@@ -381,50 +372,7 @@ pub async fn rebalance_position(
         ))));
     }
 
-    // Record rebalance intent in lifecycle tracker
-    state
-        .lifecycle
-        .record_rebalance(
-            pubkey,
-            position.pool,
-            RebalanceData {
-                old_tick_lower: position.on_chain.tick_lower,
-                old_tick_upper: position.on_chain.tick_upper,
-                new_tick_lower: request.new_tick_lower,
-                new_tick_upper: request.new_tick_upper,
-                old_liquidity: position.on_chain.liquidity,
-                new_liquidity: position.on_chain.liquidity,
-                tx_cost_lamports: 0,
-                il_at_rebalance: position.pnl.il_pct,
-                reason: RebalanceReason::Manual,
-            },
-        )
-        .await;
-
-    // Broadcast update
-    state.broadcast_position_update(PositionUpdate {
-        update_type: "rebalance_initiated".to_string(),
-        position_address: address.clone(),
-        timestamp: chrono::Utc::now(),
-        data: serde_json::json!({
-            "old_range": [position.on_chain.tick_lower, position.on_chain.tick_upper],
-            "new_range": [request.new_tick_lower, request.new_tick_upper]
-        }),
-    });
-
-    // Broadcast alert
-    state.broadcast_alert(AlertUpdate {
-        level: "info".to_string(),
-        message: format!("Rebalance initiated for position {}", address),
-        timestamp: chrono::Utc::now(),
-        position_address: Some(address.clone()),
-    });
-
-    // Actual execution requires wallet configuration
-    warn!("Rebalance recorded - actual execution requires wallet configuration");
-    Ok(Json(MessageResponse::new(
-        "Rebalance recorded. Actual execution requires wallet configuration.",
-    )))
+    Err(ApiError::not_implemented("Rebalancing on-chain"))
 }
 
 /// Get position PnL details.

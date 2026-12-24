@@ -28,7 +28,7 @@ pub use crate::server::{ApiServer, ServerConfig, shutdown_signal};
 pub use crate::state::{AlertUpdate, ApiConfig, AppState, PositionUpdate, StrategyState};
 
 // Middleware
-pub use crate::middleware::RateLimiter;
+pub use crate::middleware::{RateLimit, RateLimiter};
 
 // Routes
 pub use crate::routes::{create_router, create_versioned_router};
@@ -37,7 +37,7 @@ pub use crate::routes::{create_router, create_versioned_router};
 pub use crate::services::{PositionService, StrategyService};
 
 // Authentication
-pub use crate::auth::{AuthConfig, AuthError, AuthState, Claims, Role};
+pub use crate::auth::{AuthConfig, AuthConfigError, AuthError, AuthState, Claims, Role};
 
 // OpenAPI
 pub use crate::openapi::ApiDoc;

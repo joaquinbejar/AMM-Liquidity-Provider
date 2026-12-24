@@ -2,14 +2,11 @@
 
 use crate::error::ApiError;
 use crate::models::{OpenPositionRequest, RebalanceRequest};
-use crate::state::{AlertUpdate, AppState, PositionUpdate};
-use clmm_lp_execution::prelude::{RebalanceParams, RebalanceReason, StrategyExecutor};
+use crate::state::{AppState, PositionUpdate};
 use clmm_lp_protocols::prelude::WhirlpoolReader;
 use solana_sdk::pubkey::Pubkey;
 use std::str::FromStr;
-use std::sync::Arc;
-use tokio::sync::RwLock;
-use tracing::{info, warn};
+use tracing::info;
 
 /// Result of a position operation.
 #[derive(Debug, Clone)]
@@ -73,8 +70,6 @@ impl OperationResult {
 pub struct PositionService {
     /// Application state.
     state: AppState,
-    /// Strategy executor for rebalancing.
-    executor: Option<Arc<RwLock<StrategyExecutor>>>,
     /// Pool reader.
     pool_reader: WhirlpoolReader,
     /// Whether in dry-run mode.
@@ -85,17 +80,12 @@ impl PositionService {
     /// Creates a new position service.
     pub fn new(state: AppState) -> Self {
         let pool_reader = WhirlpoolReader::new(state.provider.clone());
+        let dry_run = state.dry_run;
         Self {
             state,
-            executor: None,
             pool_reader,
-            dry_run: true, // Default to dry-run for safety
+            dry_run,
         }
-    }
-
-    /// Sets the strategy executor.
-    pub fn set_executor(&mut self, executor: Arc<RwLock<StrategyExecutor>>) {
-        self.executor = Some(executor);
     }
 
     /// Enables or disables dry-run mode.
@@ -149,17 +139,7 @@ impl PositionService {
             )));
         }
 
-        // TODO: Implement actual position opening via WhirlpoolExecutor
-        // This would require:
-        // 1. Create position NFT
-        // 2. Increase liquidity
-        // 3. Track in lifecycle
-
-        // For now, return a placeholder
-        warn!("Position opening not yet fully implemented");
-        Ok(OperationResult::failure(
-            "Position opening requires wallet configuration",
-        ))
+        Err(ApiError::not_implemented("Opening positions on-chain"))
     }
 
     /// Closes a position.
@@ -184,17 +164,7 @@ impl PositionService {
             )));
         }
 
-        // TODO: Implement actual position closing
-        // This would require:
-        // 1. Collect fees
-        // 2. Decrease liquidity to 0
-        // 3. Close position NFT
-        // 4. Record in lifecycle
-
-        warn!("Position closing not yet fully implemented");
-        Ok(OperationResult::failure(
-            "Position closing requires wallet configuration",
-        ))
+        Err(ApiError::not_implemented("Closing positions on-chain"))
     }
 
     /// Collects fees from a position.
@@ -219,13 +189,7 @@ impl PositionService {
             )));
         }
 
-        // TODO: Implement actual fee collection
-        // This would use the Whirlpool collect_fees instruction
-
-        warn!("Fee collection not yet fully implemented");
-        Ok(OperationResult::failure(
-            "Fee collection requires wallet configuration",
-        ))
+        Err(ApiError::not_implemented("Collecting fees on-chain"))
     }
 
     /// Rebalances a position.
@@ -300,73 +264,7 @@ impl PositionService {
             )));
         }
 
-        // Execute rebalance if executor is available
-        if let Some(executor) = &self.executor {
-            let _params = RebalanceParams {
-                position: position_pubkey,
-                pool: position.pool,
-                current_tick_lower: position.on_chain.tick_lower,
-                current_tick_upper: position.on_chain.tick_upper,
-                new_tick_lower: request.new_tick_lower,
-                new_tick_upper: request.new_tick_upper,
-                current_liquidity: position.on_chain.liquidity,
-                reason: RebalanceReason::Manual,
-                current_il_pct: position.pnl.il_pct,
-            };
-
-            let _executor_guard = executor.read().await;
-            // Note: RebalanceExecutor is inside StrategyExecutor, we need to access it
-            // For now, we'll use the lifecycle tracker to record the intent
-
-            drop(_executor_guard);
-
-            // Record the rebalance request
-            self.state
-                .lifecycle
-                .record_rebalance(
-                    position_pubkey,
-                    position.pool,
-                    clmm_lp_execution::prelude::RebalanceData {
-                        old_tick_lower: position.on_chain.tick_lower,
-                        old_tick_upper: position.on_chain.tick_upper,
-                        new_tick_lower: request.new_tick_lower,
-                        new_tick_upper: request.new_tick_upper,
-                        old_liquidity: position.on_chain.liquidity,
-                        new_liquidity: position.on_chain.liquidity, // Assuming same liquidity
-                        tx_cost_lamports: 0,
-                        il_at_rebalance: position.pnl.il_pct,
-                        reason: RebalanceReason::Manual,
-                    },
-                )
-                .await;
-
-            // Broadcast update
-            self.state.broadcast_position_update(PositionUpdate {
-                update_type: "rebalance_initiated".to_string(),
-                position_address: address.to_string(),
-                timestamp: chrono::Utc::now(),
-                data: serde_json::json!({
-                    "old_range": [position.on_chain.tick_lower, position.on_chain.tick_upper],
-                    "new_range": [request.new_tick_lower, request.new_tick_upper]
-                }),
-            });
-
-            // Broadcast alert
-            self.state.broadcast_alert(AlertUpdate {
-                level: "info".to_string(),
-                message: format!("Rebalance initiated for position {}", address),
-                timestamp: chrono::Utc::now(),
-                position_address: Some(address.to_string()),
-            });
-
-            info!("Rebalance recorded - actual execution pending wallet configuration");
-            return Ok(OperationResult::success());
-        }
-
-        warn!("Rebalancing not yet fully implemented");
-        Ok(OperationResult::failure(
-            "Rebalancing requires executor configuration",
-        ))
+        Err(ApiError::not_implemented("Rebalancing on-chain"))
     }
 
     /// Increases liquidity in a position.
@@ -400,10 +298,7 @@ impl PositionService {
             )));
         }
 
-        // TODO: Implement actual liquidity increase
-        Ok(OperationResult::failure(
-            "Liquidity increase requires wallet configuration",
-        ))
+        Err(ApiError::not_implemented("Increasing liquidity on-chain"))
     }
 
     /// Decreases liquidity from a position.
@@ -441,9 +336,6 @@ impl PositionService {
             )));
         }
 
-        // TODO: Implement actual liquidity decrease
-        Ok(OperationResult::failure(
-            "Liquidity decrease requires wallet configuration",
-        ))
+        Err(ApiError::not_implemented("Decreasing liquidity on-chain"))
     }
 }

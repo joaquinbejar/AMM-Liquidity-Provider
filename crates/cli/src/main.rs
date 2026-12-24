@@ -501,7 +501,8 @@ async fn main() -> Result<()> {
                     println!("🔍 Checking database connection...");
                     match Database::connect(&database_url).await {
                         Ok(_) => {
-                            println!("✅ Connected to database: {}", database_url);
+                            // Never print the URL: it includes the password
+                            println!("✅ Connected to database");
                         }
                         Err(e) => {
                             println!("❌ Failed to connect: {}", e);
