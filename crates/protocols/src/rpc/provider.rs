@@ -1,8 +1,9 @@
 //! RPC provider with automatic failover and retry logic.
 
-use super::{HealthChecker, RpcConfig};
+use super::{CommitmentLevel, HealthChecker, RpcConfig};
 use anyhow::{Context, Result};
 use solana_client::nonblocking::rpc_client::RpcClient;
+use solana_client::rpc_config::CommitmentConfig;
 use solana_client::rpc_request::TokenAccountsFilter;
 use solana_sdk::account::Account;
 use solana_sdk::pubkey::Pubkey;
@@ -13,6 +14,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tokio::time::sleep;
 use tracing::{debug, info, warn};
+
+/// The account does not exist. It is an answer, not a failure of the endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("account not found: {0}")]
+pub struct AccountNotFound(pub Pubkey);
 
 /// Balance of a token account.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +93,12 @@ impl RpcProvider {
     /// Gets an RPC client for the current endpoint.
     async fn get_client(&self) -> RpcClient {
         let endpoint = self.current_endpoint().await;
-        RpcClient::new_with_timeout(endpoint, self.config.timeout)
+        let commitment = match self.config.commitment {
+            CommitmentLevel::Processed => CommitmentConfig::processed(),
+            CommitmentLevel::Confirmed => CommitmentConfig::confirmed(),
+            CommitmentLevel::Finalized => CommitmentConfig::finalized(),
+        };
+        RpcClient::new_with_timeout_and_commitment(endpoint, self.config.timeout, commitment)
     }
 
     /// Rotates to the next healthy endpoint.
@@ -187,15 +198,22 @@ impl RpcProvider {
     }
 
     /// Gets account data for a given address.
+    ///
+    /// # Errors
+    /// Returns [`AccountNotFound`] if the account does not exist, or another
+    /// error if every endpoint fails.
     pub async fn get_account(&self, address: &Pubkey) -> Result<Account> {
         let addr = *address;
-        self.execute_with_retry(|client| async move {
-            client
-                .get_account(&addr)
-                .await
-                .context("Failed to get account")
-        })
-        .await
+        let account = self
+            .execute_with_retry(|client| async move {
+                client
+                    .get_account_with_commitment(&addr, client.commitment())
+                    .await
+                    .map(|response| response.value)
+                    .context("Failed to get account")
+            })
+            .await?;
+        Ok(account.ok_or(AccountNotFound(addr))?)
     }
 
     /// Gets account data by address string.

@@ -3,7 +3,9 @@
 //! Provides a unified interface for database operations including
 //! connection management, repository access, and schema migrations.
 
-use super::{PoolRepository, PriceRepository, SimulationRepository};
+use super::{
+    BaselineRepository, PoolRepository, PriceRepository, SimulationRepository, StrategyRepository,
+};
 use sqlx::PgPool;
 use std::sync::Arc;
 
@@ -67,26 +69,35 @@ impl Database {
         PriceRepository::new(self.pool.clone())
     }
 
-    /// Runs database migrations.
-    ///
-    /// Executes the initial schema migration. Splits the migration file
-    /// by semicolons and executes each statement separately to support
-    /// multiple SQL commands.
+    /// Creates a StrategyRepository instance.
+    #[must_use]
+    pub fn strategies(&self) -> StrategyRepository {
+        StrategyRepository::new(self.pool.clone())
+    }
+
+    /// Creates a BaselineRepository instance.
+    #[must_use]
+    pub fn baselines(&self) -> BaselineRepository {
+        BaselineRepository::new(self.pool.clone())
+    }
+
+    /// Checks that the database answers.
     ///
     /// # Errors
-    /// Returns an error if any migration statement fails.
-    pub async fn migrate(&self) -> Result<(), sqlx::Error> {
-        let migration_sql = include_str!("../../migrations/001_initial_schema.sql");
-
-        // Split by semicolons and execute each statement separately
-        for statement in migration_sql.split(';') {
-            let trimmed = statement.trim();
-            // Skip empty statements and comments-only blocks
-            if trimmed.is_empty() || trimmed.starts_with("--") && !trimmed.contains("CREATE") {
-                continue;
-            }
-            sqlx::query(trimmed).execute(self.pool.as_ref()).await?;
-        }
+    /// Returns an error if the query fails.
+    pub async fn ping(&self) -> Result<(), sqlx::Error> {
+        sqlx::query("SELECT 1").execute(self.pool()).await?;
         Ok(())
+    }
+
+    /// Applies the pending migrations, in order.
+    ///
+    /// Databases created before migrations were recorded are fine: the first
+    /// ones only create what is missing.
+    ///
+    /// # Errors
+    /// Returns an error if a migration fails, or if an applied one was edited.
+    pub async fn migrate(&self) -> Result<(), sqlx::migrate::MigrateError> {
+        sqlx::migrate!("./migrations").run(self.pool()).await
     }
 }

@@ -147,6 +147,8 @@ pub enum RebalanceReason {
     RangeExit,
     /// IL exceeded threshold.
     ILThreshold,
+    /// Price moved away from the center of the range.
+    PriceMove,
     /// Periodic rebalance.
     Periodic,
     /// Manual trigger.

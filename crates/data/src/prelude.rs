@@ -28,8 +28,9 @@ pub use crate::providers::{
 
 // Database repositories
 pub use crate::repositories::{
-    Database, OptimizationRecord, PoolRecord, PoolRepository, PriceRecord, PriceRepository,
-    SimulationRecord, SimulationRepository, SimulationResultRecord,
+    BaselineRepository, Database, LeaderLock, OptimizationRecord, PoolRecord, PoolRepository,
+    PriceRecord, PriceRepository, SimulationRecord, SimulationRepository, SimulationResultRecord,
+    StrategyRecord, StrategyRepository,
 };
 
 // In-memory repository
