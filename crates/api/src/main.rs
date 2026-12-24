@@ -17,7 +17,7 @@ async fn main() -> Result<()> {
     }
 
     // Load .env, if present, before anything reads the environment
-    dotenv::dotenv().ok();
+    dotenvy::dotenv().ok();
 
     // Initialize logging
     tracing_subscriber::fmt::init();

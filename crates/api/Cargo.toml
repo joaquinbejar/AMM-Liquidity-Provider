@@ -41,7 +41,7 @@ uuid = { workspace = true, features = ["v4", "serde"] }
 solana-sdk = { workspace = true }
 sqlx = { workspace = true }
 futures = { workspace = true }
-dotenv = { workspace = true }
+dotenvy = { workspace = true }
 jsonwebtoken = { version = "12.0", default-features = false, features = ["aws_lc_rs"] }
 utoipa = { version = "6.0", features = ["axum_extras"] }
 utoipa-swagger-ui = { version = "10.0", features = ["axum"] }

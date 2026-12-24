@@ -52,7 +52,7 @@ jobs:
         with:
           package: ${{ matrix.crate }}
           feature-group: all-features
-          rust-toolchain: stable
+          rust-toolchain: "1.100.1"
           # On tag pushes compare against the previous commit; on PRs and manual
           # runs compare against the remote main (the PR checkout has no local
           # `main` branch, only `origin/main`)
