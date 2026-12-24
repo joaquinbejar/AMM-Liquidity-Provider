@@ -13,8 +13,6 @@ description = { workspace = true }
 clmm-lp-domain = { workspace = true }
 clmm-lp-simulation = { workspace = true }
 serde = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
 rust_decimal = { workspace = true }
 
 [dev-dependencies]

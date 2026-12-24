@@ -31,7 +31,7 @@ export default function Settings() {
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="space-y-2">
-            <label className="text-sm font-medium">API Key</label>
+            <label className="block text-sm font-medium">API Key</label>
             <input
               type="password"
               value={apiKey}

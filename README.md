@@ -137,12 +137,11 @@ graph TD
 
 | Category | Technology |
 |----------|------------|
-| **Framework** | React 18 |
+| **Framework** | React 19 |
 | **Build Tool** | Vite |
 | **Styling** | TailwindCSS |
 | **State Management** | React Query (TanStack) |
 | **Routing** | React Router |
-| **Charts** | Recharts |
 | **Icons** | Lucide React |
 
 ---
@@ -227,7 +226,7 @@ The project is being built in incremental phases. **Current version: 0.3.0**
 ### Prerequisites
 
 - **Rust**: 1.90+ (edition 2024)
-- **Node.js**: 18+ (for web dashboard)
+- **Node.js**: 22.22+ (for web dashboard)
 - **Make**: Build automation
 - **Docker**: Optional, for PostgreSQL
 - **PostgreSQL**: 14+ (optional, for persistence)
