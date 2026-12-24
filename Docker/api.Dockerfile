@@ -25,7 +25,7 @@ RUN apt-get update && apt-get install -y \
 COPY . .
 
 # Build release binary
-RUN cargo build --release --bin clmm-lp-api
+RUN cargo build --release --locked --bin clmm-lp-api
 
 # -----------------------------------------------------------------------------
 # Stage 2: Runtime

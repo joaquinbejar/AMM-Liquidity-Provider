@@ -13,7 +13,6 @@ description = { workspace = true }
 clmm-lp-domain = { workspace = true }
 solana-client = { workspace = true }
 solana-sdk = { workspace = true }
-spl-token = { workspace = true }
 serde = { workspace = true }
 anyhow = { workspace = true }
 borsh = { workspace = true }

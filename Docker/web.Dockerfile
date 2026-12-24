@@ -17,8 +17,8 @@ WORKDIR /app
 # Copy package files
 COPY web/package*.json ./
 
-# Install dependencies (using npm install since package-lock.json is not committed)
-RUN npm install --frozen-lockfile 2>/dev/null || npm install
+# Install dependencies from the committed lockfile
+RUN npm ci
 
 # Copy source files
 COPY web/ ./

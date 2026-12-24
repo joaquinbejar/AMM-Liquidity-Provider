@@ -2,6 +2,8 @@
 # Detect current branch
 CURRENT_BRANCH := $(shell git rev-parse --abbrev-ref HEAD)
 ZIP_NAME = OrderBook-rs.zip
+# Extra flags for cargo; CI sets CARGO_FLAGS=--locked
+CARGO_FLAGS ?=
 
 
 # Default target
@@ -11,7 +13,7 @@ all: test fmt lint build
 # Build the project
 .PHONY: build
 build:
-	cargo build
+	cargo build $(CARGO_FLAGS)
 
 .PHONY: release
 release:
@@ -20,7 +22,7 @@ release:
 # Run tests
 .PHONY: test
 test:
-	LOGLEVEL=WARN cargo test
+	LOGLEVEL=WARN cargo test --workspace $(CARGO_FLAGS)
 
 # Format the code
 .PHONY: fmt
@@ -30,12 +32,12 @@ fmt:
 # Check formatting
 .PHONY: fmt-check
 fmt-check:
-	cargo +stable fmt --check
+	cargo +stable fmt --all --check
 
 # Run Clippy for linting
 .PHONY: lint
 lint:
-	cargo clippy --all-targets --all-features -- -D warnings
+	cargo clippy --workspace --all-targets --all-features $(CARGO_FLAGS) -- -D warnings
 
 .PHONY: lint-fix
 lint-fix:
