@@ -28,3 +28,6 @@ src/.DS_Store
 /scripts/
 /web/node_modules/
 /web/dist/
+
+# TypeScript build info
+*.tsbuildinfo
