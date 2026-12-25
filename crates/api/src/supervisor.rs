@@ -4,7 +4,7 @@
 //! executors, and only in the replica that holds the leader lock.
 
 use crate::state::{AlertUpdate, ExecutionConfig};
-use crate::store::{DecisionStore, Journal, Strategy, StrategyStore};
+use crate::store::{DecisionStore, Journal, Strategy, StrategyStore, pnl_scope};
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use clmm_lp_execution::prelude::{CircuitBreaker, Operator, PositionMonitor, StrategyExecutor};
@@ -196,11 +196,13 @@ impl Supervisor {
         let settings = &strategy.settings;
         let pool: Pubkey = settings.pool_address.parse().context("Invalid pool")?;
 
+        let config = settings.executor_config(self.dry_run, &self.execution);
+        let owner = self.operator.wallet().filter(|_| !config.dry_run);
         let mut executor = StrategyExecutor::new(
             self.provider.clone(),
             self.monitor.clone(),
             self.operator.clone(),
-            settings.executor_config(self.dry_run, &self.execution),
+            config,
         );
         executor.set_pool(pool);
         executor.set_monitor_breaker(self.breaker.clone());
@@ -210,6 +212,7 @@ impl Supervisor {
             decisions: self.decisions.clone(),
             id: strategy.id,
             version: strategy.updated_at,
+            scope: pnl_scope(owner),
         }));
         let executor = Arc::new(executor);
 

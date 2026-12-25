@@ -489,7 +489,12 @@ impl PositionMonitor {
                 anyhow::bail!(errors.join("; "));
             }
         };
-        self.pnl_tracker.lock().await.restore(saved.clone());
+        {
+            let mut tracker = self.pnl_tracker.lock().await;
+            tracker.restore(saved.clone());
+            // Their last values are still better
+            snapshots.retain(|snapshot| !tracker.is_old(snapshot));
+        }
 
         let prices = match self.fetch_prices(&snapshots).await {
             Ok(prices) => prices,

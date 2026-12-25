@@ -23,7 +23,12 @@ export default function Positions() {
   const closeAll = useAction(closeAllPositions, {
     refresh: ['positions', 'strategies', 'strategy', 'operations'],
     message: ({ message, failed }) =>
-      [message, ...failed.map((f) => `${shortenAddress(f.position_address)}: ${f.error}`)].join('. '),
+      [
+        message,
+        ...failed.map(({ position_address: address, error }) =>
+          address ? `${shortenAddress(address)}: ${error}` : error,
+        ),
+      ].join('. '),
   })
 
   const positions = data?.positions || []

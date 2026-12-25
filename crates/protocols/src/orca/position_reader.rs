@@ -16,7 +16,6 @@ use solana_sdk::account::Account;
 use solana_sdk::pubkey::Pubkey;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, info};
 
 /// Position state from on-chain data.
@@ -107,6 +106,9 @@ const TOKEN_PROGRAMS: [&str; 2] = [
 /// Accounts per `getMultipleAccounts` request.
 const MAX_ACCOUNTS: usize = 100;
 
+/// Account with the slot and the time of the chain.
+const CLOCK: Pubkey = Pubkey::from_str_const("SysvarC1ock11111111111111111111111111111111");
+
 /// Offset of the decimals in a mint account, for both token programs.
 const MINT_DECIMALS_OFFSET: usize = 44;
 
@@ -133,6 +135,8 @@ pub struct PositionSnapshot {
     pub decimals_b: u8,
     /// Uncollected rewards, one for each reward of the pool.
     pub rewards: Vec<PositionReward>,
+    /// Slot when it was read. An RPC node can be behind another one.
+    pub slot: u64,
 }
 
 /// Uncollected reward of a position.
@@ -147,8 +151,8 @@ pub struct PositionReward {
 }
 
 impl PositionSnapshot {
-    /// Builds a snapshot from accounts read at the same slot, at a Unix time.
-    fn from_accounts(address: Pubkey, accounts: &[Account], now: u64) -> Result<Self> {
+    /// Builds a snapshot from accounts read at the same slot.
+    fn from_accounts(address: Pubkey, accounts: &[Account]) -> Result<Self> {
         let [
             position,
             pool,
@@ -156,6 +160,7 @@ impl PositionSnapshot {
             tick_array_upper,
             mint_a,
             mint_b,
+            clock,
             reward_mints @ ..,
         ] = accounts
         else {
@@ -173,7 +178,8 @@ impl PositionSnapshot {
         let state = WhirlpoolState::from_whirlpool(&whirlpool, &on_chain.pool.to_string());
         let (amount_a, amount_b) = on_chain.token_amounts(state.sqrt_price)?;
 
-        // The clock of this machine can be behind the one of the chain
+        // With the clock of this machine, the rewards could go down later
+        let (slot, now) = slot_and_time(clock)?;
         let now = now.max(whirlpool.reward_last_updated_timestamp);
         let owed = collect_rewards_quote(
             whirlpool.clone().into(),
@@ -217,8 +223,18 @@ impl PositionSnapshot {
             decimals_a: mint_decimals(mint_a)?,
             decimals_b: mint_decimals(mint_b)?,
             rewards,
+            slot,
         })
     }
+}
+
+/// Reads the slot and the Unix time of the clock account.
+fn slot_and_time(clock: &Account) -> Result<(u64, u64)> {
+    let number = |offset: usize| {
+        let bytes = clock.data.get(offset..offset + 8)?;
+        Some(u64::from_le_bytes(bytes.try_into().ok()?))
+    };
+    number(0).zip(number(32)).context("Malformed clock account")
 }
 
 /// Reads the decimals of a mint account.
@@ -309,6 +325,7 @@ impl PositionReader {
             tick_array_address(&pool, position.tick_upper_index, spacing)?,
             Pubkey::new_from_array(whirlpool.token_mint_a.to_bytes()),
             Pubkey::new_from_array(whirlpool.token_mint_b.to_bytes()),
+            CLOCK,
         ];
         let reward_mints = rewards(&whirlpool).map(|(_, info)| info.mint.to_bytes());
         addresses.extend(reward_mints.map(Pubkey::new_from_array));
@@ -323,8 +340,7 @@ impl PositionReader {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        PositionSnapshot::from_accounts(*position_address, &accounts, now)
+        PositionSnapshot::from_accounts(*position_address, &accounts)
     }
 
     /// Finds the positions of a wallet by the NFTs it holds.
@@ -366,6 +382,16 @@ mod tests {
     use super::*;
     use crate::orca::fixtures;
 
+    fn clock(slot: u64, time: u64) -> Account {
+        let mut data = vec![0; 40];
+        data[..8].copy_from_slice(&slot.to_le_bytes());
+        data[32..].copy_from_slice(&time.to_le_bytes());
+        Account {
+            data,
+            ..Account::default()
+        }
+    }
+
     fn snapshot() -> PositionSnapshot {
         PositionSnapshot::from_accounts(
             Pubkey::from_str(fixtures::POSITION_ADDRESS).unwrap(),
@@ -376,9 +402,9 @@ mod tests {
                 fixtures::tick_array_upper(),
                 fixtures::mint(9),
                 fixtures::mint(6),
+                clock(77, 0),
                 fixtures::mint(6),
             ],
-            0,
         )
         .unwrap()
     }
@@ -402,6 +428,8 @@ mod tests {
         assert_eq!(snapshot.rewards.len(), 1);
         assert_eq!(snapshot.rewards[0].mint, snapshot.pool.rewards[0].mint);
         assert_eq!(snapshot.rewards[0].amount, 0);
+        assert_eq!(snapshot.slot, 77);
+        assert_eq!(slot_and_time(&clock(5, 6)).unwrap(), (5, 6));
     }
 
     #[test]

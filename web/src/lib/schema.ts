@@ -532,12 +532,12 @@ export interface components {
             /** @description Operations that were started. Empty in dry run. */
             operations: components["schemas"]["OperationResponse"][];
         };
-        /** @description Position that could not be closed. */
+        /** @description Something that could not be closed. */
         CloseFailure: {
             /** @description Reason. */
             error: string;
-            /** @description Position address. */
-            position_address: string;
+            /** @description Position address, if it is known. */
+            position_address?: string | null;
         };
         /** @description Component health status. */
         ComponentHealth: {

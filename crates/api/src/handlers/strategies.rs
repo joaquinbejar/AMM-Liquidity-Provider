@@ -7,7 +7,7 @@ use crate::models::{
     StrategyResultsResponse,
 };
 use crate::state::AppState;
-use crate::store::Strategy;
+use crate::store::{Strategy, pnl_scope};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -269,6 +269,9 @@ pub async fn get_strategy_performance(
     let totals = state.operator.store().totals(&pool).await;
     let totals = totals.map_err(ApiError::from_store)?;
     let pnl = PoolPnL::new(&positions, &totals, owner, Utc::now());
+    let start = strategy
+        .pnl_start
+        .filter(|_| strategy.pnl_scope == Some(pnl_scope(owner)));
     let open_pnl_pct = pnl.open_usd.checked_div(pnl.entry_value_usd);
 
     Ok(Json(StrategyPerformanceResponse {
@@ -283,7 +286,7 @@ pub async fn get_strategy_performance(
         total_costs_usd: pnl.cost_usd,
         total_fees_usd: pnl.fees_usd,
         total_rewards_usd: pnl.rewards_usd,
-        pnl_since_start_usd: strategy.pnl_start.map(|start| pnl.net_usd() - start),
+        pnl_since_start_usd: start.map(|start| pnl.net_usd() - start),
         total_il_pct: pnl.il_pct * Decimal::ONE_HUNDRED,
         rebalance_count: totals.rebalances,
         total_tx_costs_lamports: totals.fee_lamports,

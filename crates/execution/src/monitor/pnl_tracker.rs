@@ -140,6 +140,9 @@ pub struct PnLBaseline {
     rewards: Vec<RewardCounter>,
     #[serde(default)]
     last: Option<Valuation>,
+    /// Slot of the last snapshot.
+    #[serde(default)]
+    slot: u64,
 }
 
 /// Reward of a pool since the baseline.
@@ -271,7 +274,9 @@ impl PnLTracker {
             owner: None,
             rewards: Vec::new(),
             last: None,
+            slot: snapshot.slot,
         });
+        entry.slot = snapshot.slot;
         entry.pool = Some(snapshot.position.pool);
         entry.owner = snapshot.position.owner;
 
@@ -323,6 +328,14 @@ impl PnLTracker {
     /// Replaces the baselines of these positions.
     pub fn restore(&mut self, baselines: HashMap<Pubkey, PnLBaseline>) {
         self.entries.extend(baselines);
+    }
+
+    /// Whether a snapshot is older than the last one, because another RPC node
+    /// answered. Its fees would look like collected.
+    #[must_use]
+    pub fn is_old(&self, snapshot: &PositionSnapshot) -> bool {
+        let entry = self.entries.get(&snapshot.position.address);
+        entry.is_some_and(|e| snapshot.slot < e.slot)
     }
 
     /// Returns the baseline of a position.
@@ -445,6 +458,7 @@ pub(crate) mod tests {
             decimals_a: 9,
             decimals_b: 6,
             rewards: vec![],
+            slot: 10,
         }
     }
 
@@ -628,6 +642,19 @@ pub(crate) mod tests {
             (pnl.pending_rewards_usd, pnl.rewards_usd),
             (dec!(0), dec!(6))
         );
+    }
+
+    #[test]
+    fn snapshots_of_a_node_that_is_behind_are_old() {
+        let mut tracker = PnLTracker::new();
+        let mut snapshot = snapshot(SOL, 0);
+        assert!(!tracker.is_old(&snapshot));
+        let usd = prices(&snapshot, dec!(50), dec!(1));
+        tracker.update(&snapshot, &usd, chrono::Utc::now()).unwrap();
+
+        assert!(!tracker.is_old(&snapshot));
+        snapshot.slot -= 1;
+        assert!(tracker.is_old(&snapshot));
     }
 
     #[test]

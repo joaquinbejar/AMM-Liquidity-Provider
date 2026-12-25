@@ -105,11 +105,12 @@ pub struct ActionResponse {
     pub operation: Option<OperationResponse>,
 }
 
-/// Position that could not be closed.
+/// Something that could not be closed.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CloseFailure {
-    /// Position address.
-    pub position_address: String,
+    /// Position address, if it is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_address: Option<String>,
     /// Reason.
     pub error: String,
 }

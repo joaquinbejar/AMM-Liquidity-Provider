@@ -37,6 +37,7 @@ fn strategy(pool: &str) -> StrategyRecord {
         config: serde_json::json!({"dry_run": true}),
         is_active: false,
         pnl_start: None,
+        pnl_scope: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }
@@ -239,15 +240,25 @@ async fn the_starting_pnl_lasts_until_the_next_start() {
     let current = async || repository.find(record.id).await.unwrap().unwrap();
     let start = async |pnl: i64| {
         let version = current().await.updated_at;
-        let saved = repository.start_pnl(record.id, version, pnl.into()).await;
+        let saved = repository
+            .start_pnl(record.id, version, "wallet", pnl.into())
+            .await;
         saved.unwrap().unwrap()
     };
 
     assert_eq!(start(-5).await, Decimal::from(-5));
     assert_eq!(start(7).await, Decimal::from(-5));
     // An executor of an older version does not write
-    let old = repository.start_pnl(record.id, record.updated_at, Decimal::ONE);
+    let old = repository.start_pnl(record.id, record.updated_at, "wallet", Decimal::ONE);
     assert_eq!(old.await.unwrap(), None);
+
+    // What a simulation lost does not count for real
+    let version = current().await.updated_at;
+    for (scope, pnl) in [("dry run", 3), ("wallet", -5)] {
+        let pnl = Decimal::from(pnl);
+        let saved = repository.start_pnl(record.id, version, scope, pnl).await;
+        assert_eq!(saved.unwrap(), Some(pnl));
+    }
 
     // Other limits do not change it, but other positions do
     record.config = serde_json::json!({"dry_run": true, "max": 1});

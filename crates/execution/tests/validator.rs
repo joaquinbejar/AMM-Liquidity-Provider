@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use clmm_lp_execution::prelude::*;
 use clmm_lp_protocols::prelude::*;
 use rust_decimal::Decimal;
@@ -83,12 +84,21 @@ impl Setup {
 
     /// An operator like the one of a replica that can send some transactions.
     fn operator(&self, transactions: u32, sol_price: Decimal) -> Operator {
+        self.operator_with(self.store.clone(), transactions, sol_price)
+    }
+
+    fn operator_with(
+        &self,
+        store: Arc<dyn OperationStore>,
+        transactions: u32,
+        sol_price: Decimal,
+    ) -> Operator {
         let prices = HashMap::from([(NATIVE_MINT, sol_price), (self.usdc, Decimal::ONE)]);
         Operator::new(
             self.provider.clone(),
             self.transactions.clone(),
             Arc::new(FixedPrices(prices)),
-            self.store.clone(),
+            store,
             Arc::new(Allowance(AtomicU32::new(transactions))),
         )
         .with_wallet(self.wallet.clone())
@@ -387,6 +397,29 @@ async fn a_rebalance_can_be_cancelled_and_retried() -> Result<()> {
     );
     assert!(cancelled.held().0 > 0 && !setup.exists(&position).await);
 
+    // The same, but it arrives while the first transaction is being prepared
+    let opened = setup.execute(open(1)).await?;
+    let position = opened.new_position.context("no position")?;
+    let rebalance = OperationRequest::Rebalance {
+        position,
+        tick_lower: tick_lower - 75 * spacing,
+        tick_upper: tick_upper - 75 * spacing,
+        follow_price: false,
+    };
+    let store = Arc::new(Interrupted(setup.store.clone(), AtomicBool::new(false)));
+    let interrupted = setup.operator_with(store, 10, setup.sol_price);
+    let id = Uuid::new_v4();
+    interrupted
+        .submit(id, &rebalance, 50, String::new())
+        .await?;
+    let closed = interrupted.run(id).await?;
+    assert_eq!(closed.status, OperationStatus::Done, "{closed:?}");
+    assert_eq!(
+        (closed.request.kind(), closed.signatures.len()),
+        ("close", 1)
+    );
+    assert!(!setup.exists(&position).await);
+
     // A rebalance that failed with its tokens in the wallet can continue
     let opened = setup.execute(open(1)).await?;
     let position = opened.new_position.context("no position")?;
@@ -416,6 +449,40 @@ async fn a_rebalance_can_be_cancelled_and_retried() -> Result<()> {
     let position = done.new_position.context("no new position")?;
     setup.execute(OperationRequest::Close { position }).await?;
     Ok(())
+}
+
+/// Somebody orders to close when the transaction is ready, just before it is saved.
+struct Interrupted(Arc<MemoryOperationStore>, AtomicBool);
+
+#[async_trait]
+impl OperationStore for Interrupted {
+    async fn create(&self, operation: &Operation) -> Result<bool> {
+        self.0.create(operation).await
+    }
+    async fn save(&self, operation: &Operation) -> Result<bool> {
+        if operation.pending.is_some() && !self.1.swap(true, Ordering::SeqCst) {
+            let mut saved = self.0.get(operation.id).await?.context("no operation")?;
+            saved.closing = true;
+            saved.version += 1;
+            assert!(self.0.save(&saved).await?);
+        }
+        self.0.save(operation).await
+    }
+    async fn get(&self, id: Uuid) -> Result<Option<Operation>> {
+        self.0.get(id).await
+    }
+    async fn recent(&self, limit: u32) -> Result<Vec<Operation>> {
+        self.0.recent(limit).await
+    }
+    async fn running(&self) -> Result<Vec<Operation>> {
+        self.0.running().await
+    }
+    async fn rebalanced_at(&self, position: &Pubkey) -> Result<Option<DateTime<Utc>>> {
+        self.0.rebalanced_at(position).await
+    }
+    async fn totals(&self, pool: &Pubkey) -> Result<PoolTotals> {
+        self.0.totals(pool).await
+    }
 }
 
 /// Prices that can fall.

@@ -76,6 +76,8 @@ pub struct Strategy {
     /// PnL in USD that its pool had when it was started. `None` until its first
     /// evaluation.
     pub pnl_start: Option<Decimal>,
+    /// Whose positions `pnl_start` counts. See [`pnl_scope`].
+    pub pnl_scope: Option<String>,
     /// Creation time.
     pub created_at: DateTime<Utc>,
     /// Time of the last change.
@@ -92,6 +94,7 @@ impl Strategy {
             settings,
             running: false,
             pnl_start: None,
+            pnl_scope: None,
             created_at: now,
             updated_at: now,
         }
@@ -145,6 +148,7 @@ impl TryFrom<StrategyRecord> for Strategy {
             },
             running: record.is_active,
             pnl_start: record.pnl_start,
+            pnl_scope: record.pnl_scope,
             created_at: record.created_at,
             updated_at: record.updated_at,
         })
@@ -167,6 +171,7 @@ impl From<&Strategy> for StrategyRecord {
             }),
             is_active: strategy.running,
             pnl_start: strategy.pnl_start,
+            pnl_scope: strategy.pnl_scope.clone(),
             created_at: strategy.created_at,
             updated_at: strategy.updated_at,
         }
@@ -335,7 +340,8 @@ impl StrategyStore {
     }
 
     /// Saves the PnL that the pool had when a strategy was started, if it is not known
-    /// yet, and returns the saved one. `None` if the strategy changed since `version`.
+    /// yet or it is of another `scope`, and returns the saved one. `None` if the strategy
+    /// changed since `version`.
     ///
     /// # Errors
     /// Returns an error if the database fails.
@@ -343,19 +349,25 @@ impl StrategyStore {
         &self,
         id: Uuid,
         version: DateTime<Utc>,
+        scope: &str,
         pnl: Decimal,
     ) -> Result<Option<Decimal>, StoreError> {
         match self {
             Self::Memory(strategies) => {
                 let mut strategies = strategies.write().await;
                 let strategy = strategies.get_mut(&id);
-                Ok(strategy
-                    .filter(|s| s.updated_at == version)
-                    .map(|s| *s.pnl_start.get_or_insert(pnl)))
+                Ok(strategy.filter(|s| s.updated_at == version).map(|s| {
+                    if s.pnl_scope.as_deref() != Some(scope) {
+                        s.pnl_scope = Some(scope.to_string());
+                        s.pnl_start = None;
+                    }
+                    *s.pnl_start.get_or_insert(pnl)
+                }))
             }
-            Self::Postgres { database, .. } => {
-                Ok(database.strategies().start_pnl(id, version, pnl).await?)
-            }
+            Self::Postgres { database, .. } => Ok(database
+                .strategies()
+                .start_pnl(id, version, scope, pnl)
+                .await?),
         }
     }
 
@@ -489,12 +501,19 @@ impl DecisionStore {
     }
 }
 
+/// Whose positions count for the PnL of a strategy: the ones of a wallet, or all of them
+/// in dry run. What a simulation lost must not close real positions.
+pub(crate) fn pnl_scope(owner: Option<Pubkey>) -> String {
+    owner.map_or_else(|| "dry run".to_string(), |wallet| wallet.to_string())
+}
+
 /// Journal of a strategy, as it was when its executor started.
 pub(crate) struct Journal {
     pub strategies: Arc<StrategyStore>,
     pub decisions: Arc<DecisionStore>,
     pub id: Uuid,
     pub version: DateTime<Utc>,
+    pub scope: String,
 }
 
 #[async_trait]
@@ -505,7 +524,7 @@ impl StrategyJournal for Journal {
 
     async fn starting_pnl(&self, current: Decimal) -> anyhow::Result<Decimal> {
         self.strategies
-            .start_pnl(self.id, self.version, current)
+            .start_pnl(self.id, self.version, &self.scope, current)
             .await?
             .ok_or_else(|| anyhow::anyhow!("the strategy changed, and it will start again"))
     }

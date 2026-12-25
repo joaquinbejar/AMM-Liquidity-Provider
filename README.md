@@ -496,7 +496,7 @@ Create a strategy in the dashboard, or with `POST /api/v1/strategies`:
 - **Types**: `static_range`, `periodic`, `threshold` and `il_limit`, the same ones of the simulations
 - **`range_width_pct`**: total width of the new ranges. 10 is 5% to each side of the price
 - **`max_il_pct`**: closes the position with more impermanent loss than this. It starts again after each rebalance
-- **`max_loss_usd`**: closes every position and stops the strategy after losing this much since it was started, with the realized PnL and the costs. It is checked at each evaluation (`eval_interval_secs`), so the final loss can be larger
+- **`max_loss_usd`**: closes every position and stops the strategy after losing this much since it was started, with the realized PnL and the costs. It is checked at each evaluation (`eval_interval_secs`), so the final loss can be larger. What the tokens lose while they are in the wallet, between closing a position and opening the next one, does not count
 - **`min_fees_to_collect_usd`**: collects the fees and rewards over this value. Default: 10
 - **`auto_execute`**: without it, decisions are only logged. With it, and without any dry run, they are signed and sent
 

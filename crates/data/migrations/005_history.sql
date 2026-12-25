@@ -4,6 +4,8 @@
 -- PnL that the pool had when the strategy was started. It is not known until its
 -- first evaluation
 ALTER TABLE strategies ADD COLUMN IF NOT EXISTS pnl_start NUMERIC;
+-- Whose positions it counts: a wallet, or every one in dry run
+ALTER TABLE strategies ADD COLUMN IF NOT EXISTS pnl_scope VARCHAR(64);
 
 -- PnL of the positions that were closed, or whose liquidity changed
 CREATE TABLE IF NOT EXISTS position_results (

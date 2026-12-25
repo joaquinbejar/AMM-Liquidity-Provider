@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 /// Columns of a [`StrategyRecord`].
 const COLUMNS: &str = "id, name, description, strategy_type, pool_address, config, is_active, \
-                       pnl_start, created_at, updated_at";
+                       pnl_start, pnl_scope, created_at, updated_at";
 
 /// Database record of a strategy.
 #[derive(Debug, Clone, FromRow)]
@@ -28,6 +28,8 @@ pub struct StrategyRecord {
     pub is_active: bool,
     /// PnL in USD that the pool had when it was started, once it is known.
     pub pnl_start: Option<Decimal>,
+    /// Whose positions `pnl_start` counts.
+    pub pnl_scope: Option<String>,
     /// Creation time.
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// Time of the last change.
@@ -150,7 +152,8 @@ impl StrategyRepository {
     }
 
     /// Saves the PnL that the pool had when the strategy was started, if it is not known
-    /// yet, and returns the saved one. `None` if the strategy changed since then.
+    /// yet or it is of another `scope`, and returns the saved one. `None` if the strategy
+    /// changed since then.
     ///
     /// # Errors
     /// Returns an error if the query fails.
@@ -158,15 +161,19 @@ impl StrategyRepository {
         &self,
         id: Uuid,
         version: chrono::DateTime<chrono::Utc>,
+        scope: &str,
         pnl: Decimal,
     ) -> Result<Option<Decimal>, sqlx::Error> {
         sqlx::query_scalar(
-            "UPDATE strategies SET pnl_start = COALESCE(pnl_start, $3) \
+            "UPDATE strategies \
+             SET pnl_start = CASE WHEN pnl_scope = $4 THEN COALESCE(pnl_start, $3) ELSE $3 END, \
+                 pnl_scope = $4 \
              WHERE id = $1 AND updated_at = $2 RETURNING pnl_start",
         )
         .bind(id)
         .bind(version)
         .bind(pnl)
+        .bind(scope)
         .fetch_optional(self.pool.as_ref())
         .await
     }

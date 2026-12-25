@@ -19,7 +19,8 @@ use clmm_lp_execution::prelude::{MonitoredPosition, Operation, OperationRequest}
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use solana_sdk::pubkey::Pubkey;
-use tracing::{info, warn};
+use std::time::Duration;
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 type ActionResult = ApiResult<(StatusCode, Json<ActionResponse>)>;
@@ -309,22 +310,68 @@ pub async fn close_all_positions(
         .map_err(|_| ApiError::internal("The request was interrupted"))?
 }
 
+/// Longest wait for the positions of the chain, when closing all of them.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn failure(position: Option<Pubkey>, error: impl std::fmt::Display) -> CloseFailure {
+    CloseFailure {
+        position_address: position.map(|p| p.to_string()),
+        error: error.to_string(),
+    }
+}
+
 /// Makes the running operations end with their position closed. Only the one of a
-/// position, or all of them.
-async fn close_running(state: &AppState, position: Option<Pubkey>) -> ApiResult<Vec<Operation>> {
+/// position, or all of them. A failure does not stop the others.
+async fn close_running(
+    state: &AppState,
+    position: Option<Pubkey>,
+) -> (Vec<Operation>, Vec<CloseFailure>) {
     let slippage = state.operator.limits().max_slippage_bps;
-    let running = state.operator.store().running().await;
-    let mut closing = Vec::new();
-    for operation in running.map_err(ApiError::from_store)? {
-        if position.is_none() || operation.request.position() == position {
-            let operation = state.operator.close_instead(operation.id, slippage).await;
-            closing.push(operation.map_err(ApiError::from_store)?);
+    let (mut closing, mut failed) = (Vec::new(), Vec::new());
+    let running = match state.operator.store().running().await {
+        Ok(running) => running,
+        Err(e) => {
+            error!(error = %format!("{e:#}"), "Cannot read the running operations");
+            failed.push(failure(position, "cannot read the running operations"));
+            return (closing, failed);
+        }
+    };
+    for operation in running {
+        let changes = operation.request.position();
+        if position.is_some() && changes != position {
+            continue;
+        }
+        match state.operator.close_instead(operation.id, slippage).await {
+            Ok(operation) => closing.push(operation),
+            Err(e) => {
+                error!(operation = %operation.id, error = %format!("{e:#}"), "Cannot redirect it");
+                let message = format!("operation {} cannot be changed", operation.id);
+                failed.push(failure(changes, message));
+            }
         }
     }
     if !closing.is_empty() {
         state.supervisor.wake();
     }
-    Ok(closing)
+    (closing, failed)
+}
+
+/// Reads the positions of the chain: an operation can have just opened one.
+async fn update_positions(state: &AppState) -> Result<(), CloseFailure> {
+    let monitor = state.monitor.clone();
+    // In its own task: a timeout must not interrupt it
+    let update = tokio::spawn(async move { monitor.update_all().await });
+    let error = match tokio::time::timeout(UPDATE_TIMEOUT, update).await {
+        Ok(Ok(Ok(()))) => return Ok(()),
+        Ok(Ok(Err(e))) => format!("{e:#}"),
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => "timeout".to_string(),
+    };
+    warn!(error, "Closing the positions that were already known");
+    Err(failure(
+        None,
+        "cannot read all the positions now: one that was opened recently can be missing",
+    ))
 }
 
 async fn close_all(state: AppState) -> ApiResult<(StatusCode, Json<CloseAllResponse>)> {
@@ -339,40 +386,41 @@ async fn close_all(state: AppState) -> ApiResult<(StatusCode, Json<CloseAllRespo
         state.supervisor.wake();
     }
 
+    let (mut closing, mut failed) = (Vec::new(), Vec::new());
+    if !state.dry_run {
+        // Also the ones that open a position that nobody has seen yet
+        (closing, failed) = close_running(&state, None).await;
+        failed.extend(update_positions(&state).await.err());
+    }
     let slippage = state.operator.limits().max_slippage_bps;
     let wallet = state.operator.wallet();
     let mut positions = state.monitor.get_positions().await;
     positions.retain(|p| state.dry_run || p.on_chain.owner == wallet);
+    positions.retain(|p| {
+        let position = Some(p.address);
+        !closing.iter().any(|o| o.request.position() == position)
+    });
+    let total = closing.len() + positions.len();
+    let mut operations: Vec<_> = closing.iter().map(OperationResponse::from).collect();
+    let mut works = 0;
 
-    let (mut operations, mut failed) = (Vec::new(), Vec::new());
-    if !state.dry_run {
-        // Also the ones that open a position that nobody has seen yet
-        for operation in close_running(&state, None).await? {
-            positions.retain(|p| Some(p.address) != operation.request.position());
-            operations.push(OperationResponse::from(&operation));
-        }
-    }
-    let total = operations.len() + positions.len();
     // One by one: this is the worst moment to reach the rate limit of the RPC
     for position in positions {
-        let request = OperationRequest::Close {
-            position: position.address,
-        };
+        let address = position.address;
+        let request = OperationRequest::Close { position: address };
         let owner = position.on_chain.owner;
         match execute(&state, owner, None, &request, slippage, "close all").await {
-            Ok(operation) => operations.extend(operation.as_ref().map(OperationResponse::from)),
+            Ok(operation) => {
+                works += 1;
+                operations.extend(operation.as_ref().map(OperationResponse::from));
+            }
+            Err(e) if state.dry_run => failed.push(failure(Some(address), e)),
             Err(e) => {
                 // A strategy can have started something in the meantime
-                let running = if state.dry_run {
-                    Vec::new()
-                } else {
-                    close_running(&state, Some(position.address)).await?
-                };
+                let (running, _) = close_running(&state, Some(address)).await;
                 if running.is_empty() {
-                    failed.push(CloseFailure {
-                        position_address: position.address.to_string(),
-                        error: e.to_string(),
-                    });
+                    failed.retain(|f| f.position_address != Some(address.to_string()));
+                    failed.push(failure(Some(address), e));
                 }
                 operations.extend(running.iter().map(OperationResponse::from));
             }
@@ -380,7 +428,6 @@ async fn close_all(state: AppState) -> ApiResult<(StatusCode, Json<CloseAllRespo
     }
 
     let (status, message) = if state.dry_run {
-        let works = total - failed.len();
         let message = format!("[DRY-RUN] {works} of {total} positions would be closed");
         (StatusCode::OK, message)
     } else {

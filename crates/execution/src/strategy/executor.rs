@@ -183,23 +183,23 @@ impl StrategyExecutor {
                 _ = ticker.tick() => {}
             }
 
-            // Check circuit breaker
-            if !self.circuit_breaker.is_allowed().await {
-                warn!("Circuit breaker open, skipping evaluation");
-                continue;
+            let mut allowed = self.circuit_breaker.is_allowed().await;
+            if !allowed {
+                warn!("Circuit breaker open, only checking the maximum loss");
             }
-
             if let Some(breaker) = &self.monitor_breaker
                 && breaker.state().await == CircuitState::Open
             {
-                warn!("The positions are not up to date, skipping evaluation");
-                continue;
+                warn!("The positions are not up to date, only checking the maximum loss");
+                allowed = false;
             }
 
-            if let Err(e) = self.evaluate_all().await {
+            if let Err(e) = self.evaluate_all(allowed).await {
                 error!(error = %e, "Strategy evaluation failed");
-                self.circuit_breaker.record_failure().await;
-            } else {
+                if allowed {
+                    self.circuit_breaker.record_failure().await;
+                }
+            } else if allowed {
                 self.circuit_breaker.record_success().await;
             }
             if self.halting.initialized() {
@@ -215,9 +215,13 @@ impl StrategyExecutor {
         self.stopped.send_replace(true);
     }
 
-    /// Evaluates the monitored positions of the pool.
-    async fn evaluate_all(&self) -> anyhow::Result<()> {
+    /// Evaluates the monitored positions of the pool. If it is not `allowed`, because of
+    /// a circuit breaker, only the maximum loss can close them.
+    async fn evaluate_all(&self, allowed: bool) -> anyhow::Result<()> {
         let max_loss = self.check_max_loss().await?;
+        if !allowed && max_loss.is_none() {
+            return Ok(());
+        }
         let mut positions = self.monitor.get_positions().await;
         positions.retain(|p| self.pool.is_none_or(|pool| p.pool == pool));
 
@@ -697,7 +701,7 @@ mod tests {
         let executor = executor(true);
         executor.monitor.insert_for_test(position()).await;
 
-        assert!(executor.evaluate_all().await.is_err());
+        assert!(executor.evaluate_all(true).await.is_err());
     }
 
     #[tokio::test]
@@ -707,8 +711,22 @@ mod tests {
         executor.set_pool(Pubkey::new_unique());
 
         // Only the pool of the strategy is read, and there is no RPC
-        let error = executor.evaluate_all().await.unwrap_err();
+        let error = executor.evaluate_all(true).await.unwrap_err();
         assert_eq!(error.to_string(), "1 evaluations failed");
+    }
+
+    #[tokio::test]
+    async fn a_circuit_breaker_does_not_stop_the_maximum_loss() {
+        let mut executor = executor(true);
+        executor.config.max_loss_usd = Some(50.into());
+        let mut position = position();
+        executor.set_pool(position.pool);
+        set_pnl(&executor, &mut position, 0).await;
+
+        // There is no RPC, so trying to do something fails
+        executor.evaluate_all(false).await.unwrap();
+        set_pnl(&executor, &mut position, -60).await;
+        assert!(executor.evaluate_all(false).await.is_err());
     }
 
     #[tokio::test]

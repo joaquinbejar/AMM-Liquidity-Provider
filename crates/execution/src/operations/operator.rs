@@ -72,6 +72,8 @@ enum Progress {
     Skipped,
     /// Another replica is the one that executes now.
     NotLeader,
+    /// Someone changed the operation: nothing was sent.
+    Changed,
 }
 
 /// Executes the operations of a wallet, one at a time.
@@ -337,7 +339,9 @@ impl Operator {
     async fn step(&self, operation: &mut Operation) -> anyhow::Result<bool> {
         operation.redirect();
         if operation.status != OperationStatus::Running {
-            self.save(operation).await?;
+            if !self.save(operation).await? {
+                return self.reload(operation).await;
+            }
             self.notify(operation);
             return Ok(false);
         }
@@ -365,6 +369,7 @@ impl Operator {
             }
             // It belongs to the other replica: nothing can be saved here
             Ok(Progress::NotLeader) => return Ok(false),
+            Ok(Progress::Changed) => return self.reload(operation).await,
             Err(e @ ExecutionError::Unknown(_)) => {
                 operation.error = Some(e.to_string());
                 false
@@ -374,9 +379,21 @@ impl Operator {
                 false
             }
         };
-        self.save(operation).await?;
+        // If a transaction is confirmed, the saved operation has it as pending
+        if !self.save(operation).await? {
+            return self.reload(operation).await;
+        }
         self.notify(operation);
         Ok(next)
+    }
+
+    /// Reads again an operation that someone changed, usually to close its position. What
+    /// was not saved is lost, so nothing of this copy can overwrite the change.
+    async fn reload(&self, operation: &mut Operation) -> anyhow::Result<bool> {
+        info!(operation = %operation.id, "The operation changed, reading it again");
+        let saved = self.store.get(operation.id).await?;
+        *operation = saved.context("The operation does not exist any more")?;
+        Ok(true)
     }
 
     /// Prepares and sends the transaction of the next step.
@@ -396,7 +413,9 @@ impl Operator {
         }
         // Saved before sending: whoever continues can find out if it was included
         operation.pending = Some(prepared.pending.clone());
-        self.save(operation).await?;
+        if !self.save(operation).await? {
+            return Ok(Progress::Changed);
+        }
 
         let effects = self.transactions.send(&prepared).await?;
         Ok(Progress::Confirmed(prepared.pending.signature, effects))
@@ -794,14 +813,18 @@ impl Operator {
         operation.error = Some(message);
     }
 
-    async fn save(&self, operation: &mut Operation) -> anyhow::Result<()> {
+    /// Saves an operation. Returns `false` if someone changed it since it was read. The
+    /// version only goes up if it was saved: otherwise the next save would overwrite
+    /// that change.
+    async fn save(&self, operation: &mut Operation) -> anyhow::Result<bool> {
+        let version = operation.version;
         operation.version += 1;
         operation.updated_at = Utc::now();
-        anyhow::ensure!(
-            self.store.save(operation).await?,
-            "another replica changed the operation"
-        );
-        Ok(())
+        let saved = self.store.save(operation).await;
+        if !matches!(saved, Ok(true)) {
+            operation.version = version;
+        }
+        saved
     }
 
     fn notify(&self, operation: &Operation) {
@@ -891,7 +914,9 @@ fn follow(tick: i32, (lower, upper): (i32, i32), spacing: u16) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operations::MemoryOperationStore;
     use rust_decimal_macros::dec;
+    use std::collections::HashMap;
 
     #[test]
     fn ranges_follow_the_price_only_when_it_moves_away() {
@@ -901,6 +926,62 @@ mod tests {
         // Near the limits, that are 443632 for this spacing
         assert_eq!(follow(443_600, (0, 800), 8), (442_832, 443_632));
         assert_eq!(follow(-443_600, (0, 800), 8), (-443_632, -442_832));
+    }
+
+    struct Nothing;
+
+    #[async_trait]
+    impl PriceSource for Nothing {
+        async fn usd_prices(&self, _: &[Pubkey]) -> anyhow::Result<HashMap<Pubkey, Decimal>> {
+            Ok(HashMap::new())
+        }
+    }
+
+    #[async_trait]
+    impl ExecutionGuard for Nothing {
+        async fn may_execute(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn an_order_to_close_is_not_overwritten() {
+        let provider = Arc::new(RpcProvider::new(RpcConfig::default()));
+        let store = Arc::new(MemoryOperationStore::default());
+        let operator = Operator::new(
+            provider.clone(),
+            Arc::new(TransactionManager::new(provider, Default::default())),
+            Arc::new(Nothing),
+            store.clone(),
+            Arc::new(Nothing),
+        );
+        let request = OperationRequest::Rebalance {
+            position: Pubkey::new_unique(),
+            tick_lower: -8,
+            tick_upper: 8,
+            follow_price: false,
+        };
+        let pool = Pubkey::new_unique();
+        let operation = Operation::new(request, pool, Default::default(), 50, String::new());
+        store.create(&operation).await.unwrap();
+
+        // It arrives while the step is being prepared
+        let mut running = operation.clone();
+        operator.close_instead(operation.id, 100).await.unwrap();
+
+        for _ in 0..2 {
+            let mut old = operation.clone();
+            assert!(!operator.save(&mut old).await.unwrap());
+            assert!(!operator.save(&mut old).await.unwrap());
+        }
+        // The step fails, because there is no wallet, and reads the order
+        assert!(operator.step(&mut running).await.unwrap());
+        assert!(running.closing);
+        assert_eq!(running.attempts, 0);
+        assert!(!operator.step(&mut running).await.unwrap());
+        let saved = store.get(operation.id).await.unwrap().unwrap();
+        assert!(saved.closing);
+        assert_eq!(saved.request.kind(), "close");
     }
 
     #[test]
