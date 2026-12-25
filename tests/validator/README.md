@@ -14,6 +14,7 @@ python3 tests/validator/start.py
 cargo test -p clmm-lp-execution --test validator -- --ignored
 ```
 
+- The CI also runs them
 - The tests create a new wallet and fund it with the faucet of the validator
 - `MAINNET_RPC_URL` changes where the pool is copied from, and `LEDGER` where it is saved
 - Start the validator again if it has been running for long: the pool does not get new

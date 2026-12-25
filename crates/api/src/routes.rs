@@ -43,6 +43,14 @@ pub fn create_router(state: AppState) -> Router {
             "/strategies/{id}/performance",
             get(handlers::get_strategy_performance),
         )
+        .route(
+            "/strategies/{id}/results",
+            get(handlers::list_strategy_results),
+        )
+        .route(
+            "/strategies/{id}/decisions",
+            get(handlers::list_strategy_decisions),
+        )
         .route("/pools", get(handlers::list_pools))
         .route("/pools/{address}", get(handlers::get_pool))
         .route("/pools/{address}/state", get(handlers::get_pool_state))
@@ -73,6 +81,7 @@ pub fn create_router(state: AppState) -> Router {
             "/positions/{address}/rebalance",
             post(handlers::rebalance_position),
         )
+        .route("/operations/{id}/retry", post(handlers::retry_operation))
         .route("/strategies", post(handlers::create_strategy))
         .route("/strategies/{id}", put(handlers::update_strategy))
         .route("/strategies/{id}", delete(handlers::delete_strategy))

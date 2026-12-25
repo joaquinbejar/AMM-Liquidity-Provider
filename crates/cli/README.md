@@ -19,7 +19,8 @@ clmm-lp-cli optimize --pool <POOL_ADDRESS> --objective sharpe
 `--output` saves the report as `.json`, `.csv`, `.html` or `.md`. `SOLANA_RPC_URL` changes the RPC
 endpoint. The commands of `db` need `DATABASE_URL`, with PostgreSQL.
 
-Simulations assume that the liquidity of the pool is constant, because there is no public history.
+There is no public history of the liquidity of the pools, so simulations assume the current one. With
+`DATABASE_URL`, `backtest` uses the one that the server `clmm-lp-api` records every hour.
 
 ## Project
 

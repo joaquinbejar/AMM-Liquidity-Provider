@@ -4,8 +4,8 @@
 //! connection management, repository access, and schema migrations.
 
 use super::{
-    BaselineRepository, OperationRepository, PoolRepository, PriceRepository, SimulationRepository,
-    StrategyRepository,
+    BaselineRepository, DecisionRepository, LiquidityRepository, OperationRepository,
+    PoolRepository, PriceRepository, SimulationRepository, StrategyRepository,
 };
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -103,6 +103,18 @@ impl Database {
     #[must_use]
     pub fn operations(&self) -> OperationRepository {
         OperationRepository::new(self.pool.clone())
+    }
+
+    /// Creates a DecisionRepository instance.
+    #[must_use]
+    pub fn decisions(&self) -> DecisionRepository {
+        DecisionRepository::new(self.pool.clone())
+    }
+
+    /// Creates a LiquidityRepository instance.
+    #[must_use]
+    pub fn liquidity(&self) -> LiquidityRepository {
+        LiquidityRepository::new(self.pool.clone())
     }
 
     /// Checks that the database answers.

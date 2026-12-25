@@ -15,7 +15,9 @@ export function StrategyForm({ initialPool, onDone }: { initialPool: string; onD
   const [width, setWidth] = useState('10')
   const [threshold, setThreshold] = useState('5')
   const [interval, setInterval] = useState('24')
+  const [maxIl, setMaxIl] = useState('')
   const [maxLoss, setMaxLoss] = useState('')
+  const [minFees, setMinFees] = useState('10')
   const [mode, setMode] = useState('watch')
   const create = useAction(createStrategy, {
     refresh: ['strategies'],
@@ -24,6 +26,7 @@ export function StrategyForm({ initialPool, onDone }: { initialPool: string; onD
   })
 
   const percent = { type: 'number', min: 0.01, max: 100, step: 'any' }
+  const dollars = { type: 'number', min: 0.01, max: 1e9, step: 'any' }
   const usesThreshold = type === 'threshold' || type === 'il_limit'
 
   return (
@@ -44,7 +47,9 @@ export function StrategyForm({ initialPool, onDone }: { initialPool: string; onD
                 range_width_pct: width,
                 rebalance_threshold_pct: usesThreshold ? threshold : undefined,
                 min_rebalance_interval_hours: Number(interval),
-                max_il_pct: maxLoss || undefined,
+                max_il_pct: maxIl || undefined,
+                max_loss_usd: maxLoss || undefined,
+                min_fees_to_collect_usd: minFees,
               },
               auto_execute: mode !== 'watch',
               dry_run: mode !== 'real',
@@ -108,11 +113,25 @@ export function StrategyForm({ initialPool, onDone }: { initialPool: string; onD
             />
           )}
           <InputField
-            label="Close with an impermanent loss of (%)"
-            hint="Optional"
+            label="Close a position with an impermanent loss of (%)"
+            hint="Optional. It starts again after each rebalance"
             {...percent}
+            value={maxIl}
+            onChange={(e) => setMaxIl(e.target.value)}
+          />
+          <InputField
+            label="Close everything and stop with a loss of (USD)"
+            hint="Optional. It counts since the strategy starts, across rebalances and with their costs"
+            {...dollars}
             value={maxLoss}
             onChange={(e) => setMaxLoss(e.target.value)}
+          />
+          <InputField
+            label="Collect fees and rewards over (USD)"
+            {...dollars}
+            value={minFees}
+            required
+            onChange={(e) => setMinFees(e.target.value)}
           />
           <SelectField
             label="Decisions"

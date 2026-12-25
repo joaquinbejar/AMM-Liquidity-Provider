@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use clmm_lp_execution::prelude::*;
 use clmm_lp_protocols::prelude::*;
 use rust_decimal::Decimal;
@@ -13,8 +14,9 @@ use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::{Keypair, Signature};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const URL: &str = "http://127.0.0.1:8899";
@@ -82,12 +84,21 @@ impl Setup {
 
     /// An operator like the one of a replica that can send some transactions.
     fn operator(&self, transactions: u32, sol_price: Decimal) -> Operator {
+        self.operator_with(self.store.clone(), transactions, sol_price)
+    }
+
+    fn operator_with(
+        &self,
+        store: Arc<dyn OperationStore>,
+        transactions: u32,
+        sol_price: Decimal,
+    ) -> Operator {
         let prices = HashMap::from([(NATIVE_MINT, sol_price), (self.usdc, Decimal::ONE)]);
         Operator::new(
             self.provider.clone(),
             self.transactions.clone(),
             Arc::new(FixedPrices(prices)),
-            self.store.clone(),
+            store,
             Arc::new(Allowance(AtomicU32::new(transactions))),
         )
         .with_wallet(self.wallet.clone())
@@ -329,6 +340,275 @@ async fn operations_work_on_chain() -> Result<()> {
     let closed = setup.execute(OperationRequest::Close { position }).await?;
     assert_eq!(closed.amount_b, 0);
     assert!(!setup.exists(&position).await);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the local validator of tests/validator"]
+async fn a_rebalance_can_be_cancelled_and_retried() -> Result<()> {
+    let setup = Setup::new().await?;
+    let owner = setup.wallet.pubkey();
+    let actions = WhirlpoolActions::new(setup.provider.clone());
+    let swap = actions
+        .swap(&owner, &POOL, &NATIVE_MINT, 5 * SOL, 50)
+        .await?;
+    let prepared = setup
+        .transactions
+        .prepare(&setup.wallet, &swap.action)
+        .await?;
+    setup.transactions.send(&prepared).await?;
+
+    let state = pool(&setup.provider).await?;
+    let spacing = i32::from(state.tick_spacing);
+    let (tick_lower, tick_upper) =
+        calculate_tick_range(state.tick_current, Decimal::new(10, 2), state.tick_spacing);
+    let usdc = (Decimal::from(1_000_000) * setup.sol_price)
+        .to_u64()
+        .context("price")?;
+    let open = |sol: u64| OperationRequest::Open {
+        pool: POOL,
+        tick_lower,
+        tick_upper,
+        max_a: sol * SOL,
+        max_b: sol * usdc,
+    };
+    let operator = setup.operator(20, setup.sol_price);
+
+    // An order to close wins over a rebalance that has just closed the position
+    let opened = setup.execute(open(1)).await?;
+    let position = opened.new_position.context("no position")?;
+    let rebalance = OperationRequest::Rebalance {
+        position,
+        tick_lower: tick_lower - 75 * spacing,
+        tick_upper: tick_upper - 75 * spacing,
+        follow_price: false,
+    };
+    let replica = setup.operator(1, setup.sol_price);
+    let id = Uuid::new_v4();
+    replica.submit(id, &rebalance, 50, String::new()).await?;
+    assert_eq!(replica.run(id).await?.step, Step::Swap);
+    operator.close_instead(id, 100).await?;
+    let cancelled = operator.run(id).await?;
+    assert_eq!(cancelled.status, OperationStatus::Done);
+    assert_eq!(cancelled.request.kind(), "close");
+    assert_eq!(
+        (cancelled.signatures.len(), cancelled.new_position),
+        (1, None)
+    );
+    assert!(cancelled.held().0 > 0 && !setup.exists(&position).await);
+
+    // The same, but it arrives while the first transaction is being prepared
+    let opened = setup.execute(open(1)).await?;
+    let position = opened.new_position.context("no position")?;
+    let rebalance = OperationRequest::Rebalance {
+        position,
+        tick_lower: tick_lower - 75 * spacing,
+        tick_upper: tick_upper - 75 * spacing,
+        follow_price: false,
+    };
+    let store = Arc::new(Interrupted(setup.store.clone(), AtomicBool::new(false)));
+    let interrupted = setup.operator_with(store, 10, setup.sol_price);
+    let id = Uuid::new_v4();
+    interrupted
+        .submit(id, &rebalance, 50, String::new())
+        .await?;
+    let closed = interrupted.run(id).await?;
+    assert_eq!(closed.status, OperationStatus::Done, "{closed:?}");
+    assert_eq!(
+        (closed.request.kind(), closed.signatures.len()),
+        ("close", 1)
+    );
+    assert!(!setup.exists(&position).await);
+
+    // Another operation closed the position first
+    let mut late = closed.clone();
+    late.id = Uuid::new_v4();
+    late.status = OperationStatus::Running;
+    late.step = Step::Close;
+    late.attempts = 2;
+    assert!(setup.store.create(&late).await?);
+    let waiting = operator.run(late.id).await?;
+    assert_eq!(waiting.status, OperationStatus::Running, "{waiting:?}");
+    let late = operator.run(late.id).await?;
+    assert_eq!(late.status, OperationStatus::Done, "{late:?}");
+    assert_eq!(late.signatures.len(), 1);
+
+    // A rebalance that failed with its tokens in the wallet can continue
+    let opened = setup.execute(open(1)).await?;
+    let position = opened.new_position.context("no position")?;
+    let rebalance = OperationRequest::Rebalance {
+        position,
+        tick_lower: tick_lower - 75 * spacing,
+        tick_upper: tick_upper - 75 * spacing,
+        follow_price: false,
+    };
+    let replica = setup.operator(1, setup.sol_price);
+    let id = Uuid::new_v4();
+    replica.submit(id, &rebalance, 50, String::new()).await?;
+    let mut failed = replica.run(id).await?;
+    failed.status = OperationStatus::Failed;
+    failed.version += 1;
+    assert!(setup.store.save(&failed).await?);
+    operator.retry(id).await?;
+    let done = operator.run(id).await?;
+    assert_eq!(done.status, OperationStatus::Done, "{done:?}");
+    assert!(operator.retry(id).await.is_err());
+    // The fees of the transactions, and the ones of the swap
+    let fees = Decimal::new(done.fee_lamports.try_into()?, 9) * setup.sol_price;
+    assert!(
+        done.cost_usd > fees && done.cost_usd < Decimal::ONE,
+        "{done:?}"
+    );
+    let position = done.new_position.context("no new position")?;
+    setup.execute(OperationRequest::Close { position }).await?;
+    Ok(())
+}
+
+/// Somebody orders to close when the transaction is ready, just before it is saved.
+struct Interrupted(Arc<MemoryOperationStore>, AtomicBool);
+
+#[async_trait]
+impl OperationStore for Interrupted {
+    async fn create(&self, operation: &Operation) -> Result<bool> {
+        self.0.create(operation).await
+    }
+    async fn save(&self, operation: &Operation) -> Result<bool> {
+        if operation.pending.is_some() && !self.1.swap(true, Ordering::SeqCst) {
+            let mut saved = self.0.get(operation.id).await?.context("no operation")?;
+            saved.closing = true;
+            saved.version += 1;
+            assert!(self.0.save(&saved).await?);
+        }
+        self.0.save(operation).await
+    }
+    async fn get(&self, id: Uuid) -> Result<Option<Operation>> {
+        self.0.get(id).await
+    }
+    async fn recent(&self, limit: u32) -> Result<Vec<Operation>> {
+        self.0.recent(limit).await
+    }
+    async fn running(&self) -> Result<Vec<Operation>> {
+        self.0.running().await
+    }
+    async fn rebalanced_at(&self, position: &Pubkey) -> Result<Option<DateTime<Utc>>> {
+        self.0.rebalanced_at(position).await
+    }
+    async fn totals(&self, pool: &Pubkey) -> Result<PoolTotals> {
+        self.0.totals(pool).await
+    }
+}
+
+/// Prices that can fall.
+struct FallingPrices(HashMap<Pubkey, Decimal>, AtomicBool);
+
+#[async_trait]
+impl PriceSource for FallingPrices {
+    async fn usd_prices(&self, _: &[Pubkey]) -> Result<HashMap<Pubkey, Decimal>> {
+        let fell = self.1.load(Ordering::Relaxed);
+        let factor = Decimal::new(if fell { 9 } else { 10 }, 1);
+        let prices = self.0.iter();
+        Ok(prices
+            .map(|(mint, price)| (*mint, price * factor))
+            .collect())
+    }
+}
+
+#[derive(Default)]
+struct Journal {
+    start: MemoryJournal,
+    halted: AtomicBool,
+    decisions: Mutex<Vec<DecisionRecord>>,
+}
+
+#[async_trait]
+impl StrategyJournal for Journal {
+    async fn record(&self, decision: &DecisionRecord) -> Result<()> {
+        self.decisions.lock().await.push(decision.clone());
+        Ok(())
+    }
+    async fn starting_pnl(&self, current: Decimal) -> Result<Decimal> {
+        self.start.starting_pnl(current).await
+    }
+    async fn halt(&self) -> Result<()> {
+        self.halted.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the local validator of tests/validator"]
+async fn the_maximum_loss_closes_and_stops() -> Result<()> {
+    let setup = Setup::new().await?;
+    let owner = setup.wallet.pubkey();
+    let state = pool(&setup.provider).await?;
+    // Above the price, so it only needs SOL
+    let spacing = i32::from(state.tick_spacing);
+    let tick_lower = (state.tick_current.div_euclid(spacing) + 10) * spacing;
+    let opened = setup
+        .execute(OperationRequest::Open {
+            pool: POOL,
+            tick_lower,
+            tick_upper: tick_lower + 100 * spacing,
+            max_a: SOL,
+            max_b: 1,
+        })
+        .await?;
+    let position = opened.new_position.context("no position")?;
+
+    let prices = HashMap::from([(NATIVE_MINT, setup.sol_price), (setup.usdc, Decimal::ONE)]);
+    let prices = Arc::new(FallingPrices(prices, AtomicBool::new(false)));
+    let config = MonitorConfig {
+        poll_interval_secs: 1,
+        ..MonitorConfig::default()
+    };
+    let monitor = PositionMonitor::new(setup.provider.clone(), config)
+        .with_wallets(vec![owner])
+        .with_prices(prices.clone());
+    let monitor = Arc::new(monitor);
+    let mut executor = StrategyExecutor::new(
+        setup.provider.clone(),
+        monitor.clone(),
+        Arc::new(setup.operator(10, setup.sol_price)),
+        ExecutorConfig {
+            eval_interval_secs: 1,
+            auto_execute: true,
+            dry_run: false,
+            max_loss_usd: Some(Decimal::ONE),
+            ..ExecutorConfig::default()
+        },
+    );
+    let journal = Arc::new(Journal::default());
+    executor.set_pool(POOL);
+    executor.set_journal(journal.clone());
+    executor.set_decision_config(DecisionConfig {
+        rule: RebalanceRule::Never,
+        ..DecisionConfig::default()
+    });
+
+    let follower = monitor.clone();
+    let following = tokio::spawn(async move { follower.run(&CircuitBreaker::default()).await });
+    let running = tokio::spawn(async move { executor.start().await });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(setup.exists(&position).await && !running.is_finished());
+
+    prices.1.store(true, Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(60), running).await??;
+    following.abort();
+
+    assert!(journal.halted.load(Ordering::Relaxed));
+    assert!(!setup.exists(&position).await);
+    let decisions = journal.decisions.lock().await;
+    let last = decisions.last().context("no decisions")?;
+    assert_eq!(
+        (last.action.as_str(), last.outcome),
+        ("close", Outcome::Done)
+    );
+    assert!(last.reason.contains("since it started"), "{last:?}");
+    // Its loss is kept, and closing did not change it
+    let pnl = monitor.pool_positions(&POOL).await?;
+    assert!(pnl.open.is_empty());
+    let fall = setup.sol_price / Decimal::TEN;
+    assert!((pnl.realized[0].net_usd() + fall).abs() < Decimal::new(1, 2));
     Ok(())
 }
 

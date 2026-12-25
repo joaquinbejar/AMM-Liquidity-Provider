@@ -6,7 +6,7 @@ use super::account::decode_whirlpool;
 use super::position_reader::mint_decimals;
 use crate::rpc::RpcProvider;
 use anyhow::{Context, Result, bail};
-use orca_whirlpools_client::Whirlpool;
+use orca_whirlpools_client::{Whirlpool, WhirlpoolRewardInfo};
 use orca_whirlpools_core::{
     FEE_RATE_DENOMINATOR, MAX_TICK_INDEX, MIN_TICK_INDEX, get_full_range_tick_indexes,
     is_full_range_only, sqrt_price_to_price, tick_index_to_price,
@@ -112,6 +112,16 @@ impl WhirlpoolReader {
     }
 }
 
+/// Tokens that a pool gives to its liquidity, besides the fees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolReward {
+    /// Mint of the token.
+    pub mint: Pubkey,
+    /// Tokens per second in their smallest unit (Q64.64), shared by the liquidity in
+    /// range.
+    pub emissions_per_second: u128,
+}
+
 /// Parsed Whirlpool state.
 #[derive(Debug, Clone)]
 pub struct WhirlpoolState {
@@ -139,6 +149,8 @@ pub struct WhirlpoolState {
     pub fee_growth_global_a: u128,
     /// Fee growth global for token B.
     pub fee_growth_global_b: u128,
+    /// Rewards of the pool.
+    pub rewards: Vec<PoolReward>,
 }
 
 impl WhirlpoolState {
@@ -165,6 +177,12 @@ impl WhirlpoolState {
             protocol_fee_rate_bps: wp.protocol_fee_rate,
             fee_growth_global_a: wp.fee_growth_global_a,
             fee_growth_global_b: wp.fee_growth_global_b,
+            rewards: rewards(wp)
+                .map(|(_, info)| PoolReward {
+                    mint: Pubkey::new_from_array(info.mint.to_bytes()),
+                    emissions_per_second: info.emissions_per_second_x64,
+                })
+                .collect(),
         }
     }
 
@@ -191,6 +209,12 @@ impl WhirlpoolState {
     pub fn is_tick_in_range(&self, tick_lower: i32, tick_upper: i32) -> bool {
         self.tick_current >= tick_lower && self.tick_current < tick_upper
     }
+}
+
+/// The rewards that a pool has, with their index. The others have no mint.
+pub(crate) fn rewards(pool: &Whirlpool) -> impl Iterator<Item = (usize, &WhirlpoolRewardInfo)> {
+    let infos = pool.reward_infos.iter().enumerate();
+    infos.filter(|(_, info)| info.mint.to_bytes() != [0; 32])
 }
 
 /// Converts a price to `Decimal`. Every price in the tick range is representable.
@@ -224,8 +248,9 @@ pub fn price_to_tick(price: Decimal) -> i32 {
 
 /// Calculates the tick range for a given price and width.
 ///
-/// `width_pct` is a fraction of the price (0.1 is 10%). The range is aligned to
-/// the tick spacing, and always contains the current tick.
+/// `width_pct` is a fraction of the price: 0.1 goes from 5% below to 5% above, like in
+/// the simulations. The range is aligned to the tick spacing, and always contains the
+/// current tick.
 #[must_use]
 pub fn calculate_tick_range(
     current_tick: i32,
@@ -238,18 +263,21 @@ pub fn calculate_tick_range(
         return (full.tick_lower_index, full.tick_upper_index);
     }
 
-    // For a symmetric range: tick_delta ≈ width / (2 * ln(1.0001))
+    // Conversions saturate: from 200% there is no lower limit
     let half_width = width_pct.to_f64().unwrap_or_default().abs() / 2.0;
-    let tick_delta = (half_width / 1.0001_f64.ln()) as i32;
+    let ticks = |ratio: f64| (ratio.max(0.0).ln() / 1.0001_f64.ln()) as i32;
 
     // Round down, also for negative ticks
     let spacing = i32::from(tick_spacing);
     let lower = current_tick
-        .saturating_sub(tick_delta)
+        .saturating_add(ticks(1.0 - half_width))
         .div_euclid(spacing)
         .saturating_mul(spacing);
-    let upper =
-        (current_tick.saturating_add(tick_delta).div_euclid(spacing) + 1).saturating_mul(spacing);
+    let upper = (current_tick
+        .saturating_add(ticks(1.0 + half_width))
+        .div_euclid(spacing)
+        + 1)
+    .saturating_mul(spacing);
 
     (
         lower.max(full.tick_lower_index),
@@ -312,6 +340,13 @@ mod tests {
         }
         // It used to give (-64, 0), which leaves tick -100 out
         assert_eq!(calculate_tick_range(-100, Decimal::ZERO, 64), (-128, -64));
+    }
+
+    #[test]
+    fn a_wide_range_is_symmetric_in_price() {
+        let (lower, upper) = calculate_tick_range(0, dec!(1), 1);
+        assert!((tick_to_price(lower) - dec!(0.5)).abs() < dec!(0.001));
+        assert!((tick_to_price(upper) - dec!(1.5)).abs() < dec!(0.001));
     }
 
     #[test]

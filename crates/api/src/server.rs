@@ -414,6 +414,9 @@ impl ApiServer {
             ])
         };
 
+        let recording = self.state.liquidity.clone();
+        let recording = recording.map(|r| tokio::spawn(async move { r.run().await }));
+
         let served = axum::serve(
             listener,
             router.into_make_service_with_connect_info::<SocketAddr>(),
@@ -421,7 +424,7 @@ impl ApiServer {
         .with_graceful_shutdown(shutdown_signal)
         .await;
 
-        for task in tracking.into_iter().flatten() {
+        for task in tracking.into_iter().flatten().chain(recording) {
             task.abort();
         }
         supervision.abort();
@@ -726,6 +729,19 @@ mod tests {
         );
         supervisor.sync().await;
         assert_eq!(supervisor.running().await, 1);
+
+        let (_, performance) = send(&router, "GET", &format!("{first}/performance"), None).await;
+        assert_eq!(performance["total_pnl_usd"], "0");
+        for list in ["results", "decisions"] {
+            let (status, body) = send(&router, "GET", &format!("{first}/{list}"), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body[list], serde_json::json!([]));
+        }
+        let retry = format!("/operations/{}/retry", uuid::Uuid::new_v4());
+        assert_eq!(
+            send(&router, "POST", &retry, None).await.0,
+            StatusCode::NOT_FOUND
+        );
 
         // Two strategies must not fight for the positions of a pool
         settings["name"] = "Second".into();

@@ -17,6 +17,9 @@ use std::ops::RangeInclusive;
 /// Seconds between evaluations.
 const EVAL_INTERVAL: RangeInclusive<u64> = 10..=86_400;
 
+/// Highest amount in USD.
+const MAX_USD: Decimal = Decimal::from_parts(1_000_000_000, 0, 0, false, 0);
+
 /// Longest name, as in the database.
 const MAX_NAME_LEN: usize = 100;
 
@@ -51,6 +54,7 @@ impl CreateStrategyRequest {
             max_priority_fee_lamports: execution.max_priority_fee_lamports,
             // The server wide dry run always wins over the strategy setting
             dry_run: server_dry_run || self.dry_run,
+            max_loss_usd: self.parameters.max_loss_usd,
             ..ExecutorConfig::default()
         }
     }
@@ -59,6 +63,7 @@ impl CreateStrategyRequest {
     #[must_use]
     pub fn decision_config(&self) -> DecisionConfig {
         let parameters = &self.parameters;
+        let defaults = DecisionConfig::default();
         DecisionConfig {
             rule: match self.strategy_type {
                 StrategyType::StaticRange => RebalanceRule::Never,
@@ -69,7 +74,10 @@ impl CreateStrategyRequest {
             max_il: parameters.max_il(),
             min_rebalance_interval_hours: parameters.min_interval(),
             range_width_pct: parameters.range_width(),
-            ..DecisionConfig::default()
+            min_fees_to_collect: parameters
+                .min_fees_to_collect_usd
+                .unwrap_or(defaults.min_fees_to_collect),
+            ..defaults
         }
     }
 }
@@ -88,6 +96,16 @@ impl StrategyParameters {
             if value.is_some_and(|v| v <= Decimal::ZERO || v > Decimal::ONE_HUNDRED) {
                 return Err(ApiError::Validation(format!(
                     "{name} must be more than 0 and at most 100"
+                )));
+            }
+        }
+        for (name, value) in [
+            ("max_loss_usd", self.max_loss_usd),
+            ("min_fees_to_collect_usd", self.min_fees_to_collect_usd),
+        ] {
+            if value.is_some_and(|v| v <= Decimal::ZERO || v > MAX_USD) {
+                return Err(ApiError::Validation(format!(
+                    "{name} must be more than 0 and at most {MAX_USD}"
                 )));
             }
         }
@@ -118,9 +136,13 @@ impl StrategyParameters {
     }
 
     /// Strategy that does in a simulation, with steps of an hour, the same as
-    /// the executor.
+    /// the executor. `max_loss` is `max_loss_usd` in the unit of the simulation.
     #[must_use]
-    pub fn simulated(&self, strategy_type: StrategyType) -> impl RebalanceStrategy + use<> {
+    pub fn simulated(
+        &self,
+        strategy_type: StrategyType,
+        max_loss: Option<Decimal>,
+    ) -> impl RebalanceStrategy + use<> {
         let threshold = self.threshold();
         let choice = match strategy_type {
             StrategyType::StaticRange => StrategyChoice::Static,
@@ -133,6 +155,7 @@ impl StrategyParameters {
         WithLimits {
             strategy: choice.build(self.range_width()),
             max_il: self.max_il(),
+            max_loss,
             min_interval: self.min_interval(),
         }
     }
@@ -162,11 +185,18 @@ fn fraction(percent: Decimal) -> Decimal {
 struct WithLimits {
     strategy: Box<dyn RebalanceStrategy>,
     max_il: Option<Decimal>,
+    max_loss: Option<Decimal>,
     min_interval: u64,
 }
 
 impl RebalanceStrategy for WithLimits {
     fn evaluate(&self, context: &StrategyContext) -> RebalanceAction {
+        let loss = -context.net_pnl;
+        if self.max_loss.is_some_and(|max| loss >= max) {
+            return RebalanceAction::Close {
+                reason: RebalanceReason::MaxLoss { loss },
+            };
+        }
         let il_pct = context.current_il_pct;
         if self.max_il.is_some_and(|max| -il_pct > max) {
             return RebalanceAction::Close {
@@ -244,6 +274,8 @@ pub(crate) mod tests {
         no_interval.parameters.min_rebalance_interval_hours = Some(0);
         let mut always_closes = settings(StrategyType::IlLimit);
         always_closes.parameters.max_il_pct = Some(Decimal::from(5));
+        let mut no_loss = settings(StrategyType::StaticRange);
+        no_loss.parameters.max_loss_usd = Some(Decimal::ZERO);
         let mut too_often = settings(StrategyType::StaticRange);
         too_often.parameters.eval_interval_secs = Some(1);
 
@@ -253,6 +285,7 @@ pub(crate) mod tests {
             too_wide,
             no_interval,
             always_closes,
+            no_loss,
             too_often,
         ] {
             assert!(wrong.validate().is_err(), "{wrong:?}");

@@ -38,6 +38,17 @@ impl Decision {
         }
     }
 
+    /// Name of the action.
+    #[must_use]
+    pub fn action(&self) -> &'static str {
+        match self {
+            Self::Hold => "hold",
+            Self::Rebalance { .. } => "rebalance",
+            Self::Close => "close",
+            Self::CollectFees => "collect",
+        }
+    }
+
     /// Returns true if this decision requires a transaction.
     #[must_use]
     pub fn requires_transaction(&self) -> bool {

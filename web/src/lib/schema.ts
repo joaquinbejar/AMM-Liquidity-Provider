@@ -150,6 +150,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/operations/{id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Continue a rebalance that failed after closing its position. It opens the new one
+         *     with the tokens that it left in the wallet.
+         */
+        post: operations["retry_operation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/pools": {
         parameters: {
             query?: never;
@@ -247,8 +267,8 @@ export interface paths {
         put?: never;
         /**
          * Stop every strategy, and close every position of the wallet.
-         * @description It uses the maximum slippage. A position with another operation running is
-         *     reported as failed: repeat the request when it ends.
+         * @description It uses the maximum slippage. An operation that is running ends with its position
+         *     closed, instead of what it was doing.
          */
         post: operations["close_all_positions"];
         delete?: never;
@@ -400,6 +420,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/strategies/{id}/decisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List what a strategy decided, and why. The same decision in a row is only listed
+         *     once.
+         */
+        get: operations["list_strategy_decisions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/strategies/{id}/performance": {
         parameters: {
             query?: never;
@@ -407,8 +447,25 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get the performance of the positions of a strategy. */
+        /** Get the performance of the positions of a strategy, open and closed. */
         get: operations["get_strategy_performance"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/strategies/{id}/results": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List what the positions of a strategy made until they were closed or changed. */
+        get: operations["list_strategy_results"];
         put?: never;
         post?: never;
         delete?: never;
@@ -475,12 +532,12 @@ export interface components {
             /** @description Operations that were started. Empty in dry run. */
             operations: components["schemas"]["OperationResponse"][];
         };
-        /** @description Position that could not be closed. */
+        /** @description Something that could not be closed. */
         CloseFailure: {
             /** @description Reason. */
             error: string;
-            /** @description Position address. */
-            position_address: string;
+            /** @description Position address, if it is known. */
+            position_address?: string | null;
         };
         /** @description Component health status. */
         ComponentHealth: {
@@ -509,6 +566,34 @@ export interface components {
             pool_address: string;
             /** @description Strategy type. */
             strategy_type: components["schemas"]["StrategyType"];
+        };
+        /** @description What a strategy decided about a position, and why. */
+        DecisionResponse: {
+            /** @description Action: hold, rebalance, close or collect. */
+            action: string;
+            /** @description More about what happened: an error, or the cost of a rebalance. */
+            detail?: string | null;
+            /** @description First time. */
+            first_at: string;
+            /** @description Identifier. */
+            id: string;
+            /** @description Last time. */
+            last_at: string;
+            /** @description Position that replaced it. */
+            new_position_address?: string | null;
+            /** @description Operation that it started. */
+            operation_id?: string | null;
+            /** @description What happened: held, delayed, logged, simulated, done, started, failed or ignored. */
+            outcome: string;
+            /** @description Position address. */
+            position_address: string;
+            /** @description Why, with the values of the last time. */
+            reason: string;
+            /**
+             * Format: int32
+             * @description Times in a row.
+             */
+            times: number;
         };
         /** @description Request to remove part of the liquidity of a position. */
         DecreaseRequest: {
@@ -565,6 +650,11 @@ export interface components {
              * @description Slippage tolerance in basis points.
              */
             slippage_tolerance_bps?: number;
+        };
+        /** @description Decisions of a strategy. */
+        ListDecisionsResponse: {
+            /** @description Last decisions, newest first. */
+            decisions: components["schemas"]["DecisionResponse"][];
         };
         /** @description List operations response. */
         ListOperationsResponse: {
@@ -643,6 +733,10 @@ export interface components {
              * @description Failed attempts of the current step.
              */
             attempts: number;
+            /** @description Whether it can be retried: a rebalance failed with its tokens in the wallet. */
+            can_retry: boolean;
+            /** @description Fees and value lost in the swap, in USD. */
+            cost_usd: string;
             /** @description Creation time. */
             created_at: string;
             /** @description Last error. If it failed, it says where the tokens are. */
@@ -714,11 +808,15 @@ export interface components {
             pending_fees_b: number;
             /** @description Uncollected fees in USD. */
             pending_fees_usd: string;
+            /** @description Uncollected rewards of the pool in USD. */
+            pending_rewards_usd: string;
+            /** @description Rewards of the pool earned in USD. */
+            rewards_earned_usd: string;
             /** @description Start of the PnL: when tracking began, or the last liquidity change. */
             tracked_since?: string | null;
             /** @description Unrealized PnL percentage, without fees. */
             unrealized_pnl_pct: string;
-            /** @description Unrealized PnL in USD, without fees. */
+            /** @description Unrealized PnL in USD, without fees nor rewards. */
             unrealized_pnl_usd: string;
             /** @description Time of the prices used. */
             valued_at?: string | null;
@@ -821,6 +919,8 @@ export interface components {
             total_pnl_pct: string;
             /** @description Total PnL in USD. */
             total_pnl_usd: string;
+            /** @description Total rewards earned in USD. */
+            total_rewards_usd: string;
             /** @description Total value in USD. */
             total_value_usd: string;
             /**
@@ -866,6 +966,27 @@ export interface components {
          * @enum {string}
          */
         PositionStatus: "active" | "out_of_range" | "closed" | "pending";
+        /** @description What a position made until it was closed, or its liquidity changed. */
+        RealizedPnLResponse: {
+            /** @description Value in USD at the start. */
+            entry_value_usd: string;
+            /** @description Value in USD at the end, without fees. */
+            exit_value_usd: string;
+            /** @description Fees in USD. */
+            fees_usd: string;
+            /** @description Value in USD, at the end, of holding the tokens instead. */
+            hodl_value_usd: string;
+            /** @description Net PnL in USD. The costs of the operations are not included. */
+            net_pnl_usd: string;
+            /** @description Position address. */
+            position_address: string;
+            /** @description Rewards in USD. */
+            rewards_usd: string;
+            /** @description Start. */
+            since: string;
+            /** @description End. */
+            until: string;
+        };
         /** @description Request to rebalance a position. */
         RebalanceRequest: {
             /**
@@ -985,8 +1106,19 @@ export interface components {
              * @description Evaluation interval in seconds. Default: 300.
              */
             eval_interval_secs?: number | null;
-            /** @description Impermanent loss that closes the position. Default: none. */
+            /**
+             * @description Impermanent loss that closes a position. It counts since the position was opened
+             *     or changed, so a rebalance starts again. Default: none.
+             */
             max_il_pct?: string | null;
+            /**
+             * @description Loss in USD that closes every position and stops the strategy. It counts since the
+             *     strategy was started, with the positions already closed and the costs. Default:
+             *     none.
+             */
+            max_loss_usd?: string | null;
+            /** @description Uncollected fees and rewards in USD that are collected. Default: 10. */
+            min_fees_to_collect_usd?: string | null;
             /**
              * Format: int64
              * @description Minimum hours between rebalances. Default: 24.
@@ -997,13 +1129,27 @@ export interface components {
             /** @description What causes a rebalance, for the threshold and IL limit types. Default: 5. */
             rebalance_threshold_pct?: string | null;
         };
-        /** @description Performance of the positions that a strategy manages now. */
+        /**
+         * @description Performance of the positions that a strategy manages, since tracking began. The ones
+         *     already closed count too.
+         */
         StrategyPerformanceResponse: {
+            /** @description PnL of the open positions, as a percentage of their value at the start. */
+            open_pnl_pct: string;
+            /** @description PnL of the open positions in USD. */
+            open_pnl_usd: string;
+            /**
+             * @description Total PnL in USD since the strategy was started. It is what counts for its
+             *     maximum loss. Missing until its first evaluation.
+             */
+            pnl_since_start_usd?: string | null;
             /**
              * Format: int32
-             * @description Positions in its pool.
+             * @description Open positions in its pool.
              */
             positions: number;
+            /** @description PnL in USD of the positions that were closed, or changed. */
+            realized_pnl_usd: string;
             /**
              * Format: int32
              * @description Rebalances done in its pool.
@@ -1011,14 +1157,16 @@ export interface components {
             rebalance_count: number;
             /** @description Strategy ID. */
             strategy_id: string;
-            /** @description Total fees earned in USD. */
+            /** @description Transactions and value lost in the swaps in USD. */
+            total_costs_usd: string;
+            /** @description Total fees earned in USD. They are part of the PnL. */
             total_fees_usd: string;
-            /** @description Mean IL percentage (-5 is a 5% loss). */
+            /** @description Mean IL percentage of the open positions (-5 is a 5% loss). */
             total_il_pct: string;
-            /** @description Total PnL percentage. */
-            total_pnl_pct: string;
-            /** @description Total PnL in USD. */
+            /** @description Total PnL in USD: the open and the realized ones, minus the costs. */
             total_pnl_usd: string;
+            /** @description Total rewards earned in USD. They are part of the PnL. */
+            total_rewards_usd: string;
             /**
              * Format: int64
              * @description Fees of the transactions in its pool, in lamports.
@@ -1028,7 +1176,7 @@ export interface components {
             total_value_usd: string;
             /**
              * Format: int32
-             * @description Positions without prices, not included in the totals.
+             * @description Open positions without prices, not included in the totals.
              */
             unvalued_positions: number;
         };
@@ -1056,6 +1204,13 @@ export interface components {
             strategy_type: components["schemas"]["StrategyType"];
             /** @description Updated timestamp. */
             updated_at: string;
+        };
+        /** @description Results of the positions of a strategy that are over. */
+        StrategyResultsResponse: {
+            /** @description Last results, newest first. */
+            results: components["schemas"]["RealizedPnLResponse"][];
+            /** @description Total count. */
+            total: number;
         };
         /**
          * @description Strategy type. They are the same ones of the simulations.
@@ -1292,6 +1447,47 @@ export interface operations {
             };
             /** @description Operation not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    retry_operation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Operation ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Operation started again */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Operation not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description It cannot continue */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2113,6 +2309,41 @@ export interface operations {
             };
         };
     };
+    list_strategy_decisions: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of elements, up to 500. Default: 50. */
+                limit?: number | null;
+            };
+            header?: never;
+            path: {
+                /** @description Strategy ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Last decisions, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListDecisionsResponse"];
+                };
+            };
+            /** @description Strategy not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     get_strategy_performance: {
         parameters: {
             query?: never;
@@ -2132,6 +2363,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StrategyPerformanceResponse"];
+                };
+            };
+            /** @description Strategy not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_strategy_results: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of elements, up to 500. Default: 50. */
+                limit?: number | null;
+            };
+            header?: never;
+            path: {
+                /** @description Strategy ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Last results, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StrategyResultsResponse"];
                 };
             };
             /** @description Strategy not found */

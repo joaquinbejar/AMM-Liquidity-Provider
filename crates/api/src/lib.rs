@@ -17,6 +17,8 @@ pub mod auth;
 pub mod error;
 /// Request handlers.
 pub mod handlers;
+/// Record of the liquidity of the pools.
+pub mod liquidity;
 /// Metrics for Prometheus.
 pub mod metrics;
 /// Middleware components.

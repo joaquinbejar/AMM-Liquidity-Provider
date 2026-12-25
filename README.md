@@ -148,17 +148,17 @@ graph TD
 
 ## 📅 Roadmap & Status
 
-The project is being built in incremental phases. **Current version: 0.3.3**
+The project is being built in incremental phases. **Current version: 0.4.0**
 
 | Phase | Name | Status | Notes |
 |-------|------|--------|-------|
 | 0 | Foundation | ✅ Complete |  |
 | 1 | Core Domain Models | ✅ Complete |  |
-| 2 | Simulation Engine | ✅ Complete | Assumes the current pool liquidity: there is no public history |
+| 2 | Simulation Engine | ✅ Complete | The API records the pool liquidity: without records, it assumes the current one |
 | 3 | Data Integration | ✅ Complete | Jupiter only has current prices, not history |
 | 4 | Optimization Engine | ✅ Complete |  |
 | 5 | CLI & Reporting | ✅ Complete |  |
-| 6 | Database & Persistence | ✅ Complete | Strategies and PnL start, in PostgreSQL |
+| 6 | Database & Persistence | ✅ Complete | Strategies with their decisions, PnL history and pool liquidity, in PostgreSQL |
 | 7 | Blockchain Integration | ✅ Complete | Without positions in bundles, nor tokens with transfer hooks |
 | 8 | Live Monitoring | ✅ Complete | Without a database, the PnL start is lost on restart |
 | 9 | Transaction Execution | 🚧 Beta | Tested with a local validator, not with real funds |
@@ -201,13 +201,16 @@ The project is being built in incremental phases. **Current version: 0.3.3**
 ### Live Monitoring
 
 - **Wallet Tracking**: Set `TRACKED_WALLETS` and the API follows every Whirlpool position of those wallets (not the ones inside bundles)
-- **PnL Calculation**: Value, fees and IL in USD, with the real token amounts. PnL counts since tracking started, or since the last liquidity change, because the chain does not store the entry price
+- **PnL Calculation**: Value, fees, rewards of the pool and IL in USD, with the real token amounts. PnL counts since tracking started, or since the last liquidity change, because the chain does not store the entry price
+- **PnL History**: What each position made is kept when it is closed, rebalanced or changed, and the cost of the operations is subtracted
 - **Alerts**: Range exit and entry, IL and pending fees, by Telegram, Discord or webhook
 
 ### Execution
 
 - **Operations**: Open, increase, decrease, collect, rebalance and close. Each one is saved in PostgreSQL before every transaction, so a restart continues it instead of repeating it
 - **Limits**: Value of each operation, slippage and priority fee, set in the server
+- **Stop-loss**: A strategy can have a maximum loss in USD. It counts across rebalances, closes every position and stops the strategy
+- **Decisions**: What each strategy decided and why, also in dry run
 - **Simulation**: Every transaction is simulated before it is signed. In dry run, that is all
 
 ### REST API
@@ -482,6 +485,7 @@ Create a strategy in the dashboard, or with `POST /api/v1/strategies`:
     "range_width_pct": "10",
     "rebalance_threshold_pct": "4",
     "max_il_pct": "8",
+    "max_loss_usd": "50",
     "min_rebalance_interval_hours": 4
   },
   "auto_execute": false,
@@ -491,7 +495,9 @@ Create a strategy in the dashboard, or with `POST /api/v1/strategies`:
 
 - **Types**: `static_range`, `periodic`, `threshold` and `il_limit`, the same ones of the simulations
 - **`range_width_pct`**: total width of the new ranges. 10 is 5% to each side of the price
-- **`max_il_pct`**: closes the position with more impermanent loss than this
+- **`max_il_pct`**: closes the position with more impermanent loss than this. It starts again after each rebalance
+- **`max_loss_usd`**: closes every position and stops the strategy after losing this much since it was started, with the realized PnL and the costs. It is checked at each evaluation (`eval_interval_secs`), so the final loss can be larger. What the tokens lose while they are in the wallet, between closing a position and opening the next one, does not count
+- **`min_fees_to_collect_usd`**: collects the fees and rewards over this value. Default: 10
 - **`auto_execute`**: without it, decisions are only logged. With it, and without any dry run, they are signed and sent
 
 A strategy manages every tracked position of its pool, and only one can run in each pool.
@@ -535,7 +541,7 @@ A strategy manages every tracked position of its pool, and only one can run in e
 | POST | `/api/v1/positions/:address/collect` | Collect fees |
 | POST | `/api/v1/positions/:address/increase` | Add liquidity |
 | POST | `/api/v1/positions/:address/decrease` | Remove part of the liquidity |
-| POST | `/api/v1/positions/close-all` | Stop every strategy and close every position |
+| POST | `/api/v1/positions/close-all` | Stop every strategy and close every position, also the ones with an operation running |
 
 ### Operations
 
@@ -547,6 +553,7 @@ safely after a timeout.
 |--------|----------|-------------|
 | GET | `/api/v1/operations` | Last operations |
 | GET | `/api/v1/operations/:id` | Status, transactions and error |
+| POST | `/api/v1/operations/:id/retry` | Continue a rebalance that failed with its tokens in the wallet |
 
 ### Strategies
 
@@ -559,7 +566,9 @@ safely after a timeout.
 | DELETE | `/api/v1/strategies/:id` | Delete strategy |
 | POST | `/api/v1/strategies/:id/start` | Start strategy |
 | POST | `/api/v1/strategies/:id/stop` | Stop strategy |
-| GET | `/api/v1/strategies/:id/performance` | PnL of its positions |
+| GET | `/api/v1/strategies/:id/performance` | PnL of its positions, open and closed |
+| GET | `/api/v1/strategies/:id/results` | What each closed position made |
+| GET | `/api/v1/strategies/:id/decisions` | What it decided, and why |
 
 ### Pools
 
@@ -673,7 +682,7 @@ The project uses GitHub Actions for continuous integration and deployment:
 | Workflow | Trigger | Description |
 |----------|---------|-------------|
 | **Build** | Push/PR | Compile all crates |
-| **Tests** | Push/PR | Run unit and integration tests |
+| **Tests** | Push/PR | Run unit and integration tests, also with a local validator |
 | **Lint** | Push/PR | Clippy linting |
 | **Format** | Push/PR | rustfmt check |
 | **Coverage** | Push/PR | Code coverage with Codecov |

@@ -6,9 +6,11 @@
 //! - Range status monitoring
 
 mod pnl_tracker;
+mod pool_pnl;
 mod position_monitor;
 
 pub use pnl_tracker::*;
+pub use pool_pnl::*;
 pub use position_monitor::*;
 
 #[cfg(test)]

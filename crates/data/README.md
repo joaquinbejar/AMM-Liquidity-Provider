@@ -5,7 +5,7 @@ Market data and storage for concentrated liquidity positions:
 - **Providers**: GeckoTerminal (hourly history of a pool), Orca (statistics of the pools), Jupiter
   (current prices), Birdeye and CSV files. Birdeye has not been tested with a real key
 - **Cache**: in memory and in files
-- **PostgreSQL**: strategies, operations, simulations and prices. The crate includes its migrations
+- **PostgreSQL**: strategies, operations, PnL history, pool liquidity, simulations and prices. The crate includes its migrations
 
 ```rust,no_run
 use clmm_lp_data::prelude::*;

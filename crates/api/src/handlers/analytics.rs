@@ -10,6 +10,7 @@ use clmm_lp_protocols::prelude::WhirlpoolReader;
 use clmm_lp_simulation::prelude::simulate;
 use rust_decimal::Decimal;
 use solana_sdk::pubkey::Pubkey;
+use tracing::warn;
 
 /// Get portfolio analytics.
 #[utoipa::path(
@@ -28,6 +29,7 @@ pub async fn get_portfolio_analytics(
     let mut total_value = Decimal::ZERO;
     let mut total_pnl = Decimal::ZERO;
     let mut total_fees = Decimal::ZERO;
+    let mut total_rewards = Decimal::ZERO;
     let mut total_il = Decimal::ZERO;
     let mut total_entry = Decimal::ZERO;
     let mut in_range_count = 0u32;
@@ -50,6 +52,7 @@ pub async fn get_portfolio_analytics(
         total_value += position.pnl.current_value_usd;
         total_pnl += position.pnl.net_pnl_usd;
         total_fees += position.pnl.fees_usd;
+        total_rewards += position.pnl.rewards_usd;
         total_il += position.pnl.il_pct * Decimal::ONE_HUNDRED;
 
         if position.pnl.net_pnl_pct > best_pnl {
@@ -81,6 +84,7 @@ pub async fn get_portfolio_analytics(
         total_pnl_usd: total_pnl,
         total_pnl_pct,
         total_fees_usd: total_fees,
+        total_rewards_usd: total_rewards,
         total_il_pct: avg_il,
         active_positions: position_count,
         unvalued_positions: position_count - valued_count,
@@ -120,7 +124,7 @@ pub async fn run_simulation(
     let start = timestamp(request.start_date);
     let end = timestamp(request.end_date) + 24 * HOUR - 1;
 
-    let market = PoolMarket::load(
+    let mut market = PoolMarket::load(
         &WhirlpoolReader::new(state.provider.clone()),
         &state.history,
         &request.pool_address,
@@ -130,7 +134,30 @@ pub async fn run_simulation(
     .await
     .map_err(ApiError::from_chain)?;
 
-    simulate_position(&request, &market).map(Json)
+    if let Some(database) = &state.database
+        && let Err(e) = market.load_liquidity(database).await
+    {
+        // The answer says what it uses
+        warn!(error = %format!("{e:#}"), "Simulating with the current liquidity");
+    }
+    let max_loss = match request.parameters.max_loss_usd {
+        Some(max_loss) => Some((max_loss, usd_price(&state, &market.mint_b).await?)),
+        None => None,
+    };
+
+    simulate_position(&request, &market, max_loss).map(Json)
+}
+
+async fn usd_price(state: &AppState, mint: &str) -> ApiResult<Decimal> {
+    let unavailable =
+        || ApiError::ServiceUnavailable("The price of token B in USD is not available".to_string());
+    let mint: Pubkey = mint.parse().map_err(|_| unavailable())?;
+    let prices = state.operator.prices().usd_prices(&[mint]).await;
+    prices
+        .ok()
+        .and_then(|prices| prices.get(&mint).copied())
+        .filter(|price| !price.is_zero())
+        .ok_or_else(unavailable)
 }
 
 fn validate(request: &SimulationRequest) -> ApiResult<()> {
@@ -160,6 +187,7 @@ fn validate(request: &SimulationRequest) -> ApiResult<()> {
 fn simulate_position(
     request: &SimulationRequest,
     market: &PoolMarket,
+    max_loss: Option<(Decimal, Decimal)>,
 ) -> ApiResult<SimulationResponse> {
     let invalid = |reason: &str| ApiError::Validation(reason.to_string());
     let costs = Costs {
@@ -169,12 +197,23 @@ fn simulate_position(
     let range = market
         .tick_range(request.tick_lower, request.tick_upper)
         .ok_or_else(|| invalid("the range is not valid for this pool"))?;
+    let mut assumptions = market.assumptions(costs);
+    let max_loss = max_loss.map(|(usd, price)| {
+        let loss = usd / price;
+        assumptions.push(format!(
+            "The maximum loss of {usd} USD is {:.2} {}, at the current price.",
+            loss, market.symbol_b
+        ));
+        loss
+    });
     let summary = simulate(
         &market.config(request.initial_capital, range, costs),
         &market.prices(),
         &market.volume(),
-        &market.liquidity,
-        &request.parameters.simulated(request.strategy_type),
+        &market.hourly_liquidity(),
+        &request
+            .parameters
+            .simulated(request.strategy_type, max_loss),
     )
     .map_err(|e| invalid(&e.to_string()))?
     .summary;
@@ -205,6 +244,6 @@ fn simulate_position(
         rebalance_count: summary.rebalance_count,
         rebalance_cost: summary.total_rebalance_cost,
         closed_early: summary.closed_early,
-        assumptions: market.assumptions(costs),
+        assumptions,
     })
 }

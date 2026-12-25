@@ -1,8 +1,10 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { ConfirmButton } from '@/components/ui/confirm-button'
 import { QueryMessage } from '@/components/QueryMessage'
-import { getOperations, type Operation } from '@/lib/api'
+import { useAction } from '@/hooks/use-action'
+import { getOperations, retryOperation, type Operation } from '@/lib/api'
 import { formatDate, shortenAddress } from '@/lib/utils'
 
 const STATUS: Record<string, string> = {
@@ -25,6 +27,7 @@ export default function Operations() {
     queryFn: getOperations,
     refetchInterval: 15000,
   })
+  const retry = useAction(retryOperation, { refresh: ['operations'] })
 
   return (
     <div className="space-y-6">
@@ -64,6 +67,19 @@ export default function Operations() {
                           <Status operation={operation} />
                           {operation.error && (
                             <p className="mt-2 max-w-md break-words text-muted-foreground">{operation.error}</p>
+                          )}
+                          {operation.can_retry && (
+                            <div className="mt-2">
+                              <ConfirmButton
+                                size="sm"
+                                variant="outline"
+                                question="Open the new position with the tokens in the wallet?"
+                                onConfirm={() => retry.mutate(operation.id)}
+                                disabled={retry.isPending}
+                              >
+                                Retry
+                              </ConfirmButton>
+                            </div>
                           )}
                         </td>
                         <td className="py-3 pr-4 font-mono">

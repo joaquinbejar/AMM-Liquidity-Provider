@@ -51,6 +51,7 @@ mod tests {
             steps_since_rebalance: 100,
             current_il_pct: dec!(-0.05),
             total_fees_earned: dec!(100),
+            net_pnl: dec!(0),
         };
         assert_eq!(strategy.evaluate(&ctx), RebalanceAction::Hold);
 

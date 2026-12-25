@@ -1,10 +1,11 @@
 //! Application state shared across handlers.
 
 use crate::auth::AuthConfig;
+use crate::liquidity::LiquidityRecorder;
 use crate::metrics::HttpMetrics;
 use crate::operations::{LeaderGuard, OperationMetrics, on_change};
 use crate::pool_directory::PoolDirectory;
-use crate::store::{DatabaseBaselines, DatabaseOperations, StrategyStore};
+use crate::store::{DatabaseBaselines, DatabaseOperations, DecisionStore, StrategyStore};
 use crate::supervisor::Supervisor;
 use crate::tracking::{TrackingConfig, build_monitor, jupiter};
 use clmm_lp_data::prelude::{Database, GeckoTerminalProvider};
@@ -35,6 +36,12 @@ pub struct AppState {
     pub circuit_breaker: Arc<CircuitBreaker>,
     /// Strategies.
     pub strategies: Arc<StrategyStore>,
+    /// Decisions of the strategies.
+    pub decisions: Arc<DecisionStore>,
+    /// Database, if there is one.
+    pub database: Option<Database>,
+    /// Records the liquidity of the pools. Missing without a database.
+    pub liquidity: Option<Arc<LiquidityRecorder>>,
     /// Runs the strategies.
     pub supervisor: Arc<Supervisor>,
     /// Statistics of the pools.
@@ -103,7 +110,17 @@ impl AppState {
             None => Arc::new(MemoryOperationStore::default()),
         };
         let dry_run = api_config.dry_run;
-        let strategies = Arc::new(StrategyStore::new(database));
+        let decisions = Arc::new(DecisionStore::new(database.as_ref()));
+        let strategies = Arc::new(StrategyStore::new(database.clone()));
+        let liquidity = database.as_ref().map(|database| {
+            Arc::new(LiquidityRecorder::new(
+                database.liquidity(),
+                provider.clone(),
+                strategies.clone(),
+                monitor.clone(),
+                leader.clone(),
+            ))
+        });
         let operation_metrics = Arc::new(OperationMetrics::default());
         let mut operator = Operator::new(
             provider.clone(),
@@ -124,6 +141,7 @@ impl AppState {
         let operator = Arc::new(operator);
         let supervisor = Arc::new(Supervisor::new(
             strategies.clone(),
+            decisions.clone(),
             provider.clone(),
             monitor.clone(),
             operator.clone(),
@@ -141,6 +159,9 @@ impl AppState {
             operation_metrics,
             circuit_breaker,
             strategies,
+            decisions,
+            database,
+            liquidity,
             supervisor,
             pools: Arc::default(),
             history: Arc::new(GeckoTerminalProvider::new()),

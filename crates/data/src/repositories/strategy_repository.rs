@@ -1,12 +1,13 @@
 //! Strategy repository.
 
+use rust_decimal::Decimal;
 use sqlx::{FromRow, PgPool};
 use std::sync::Arc;
 use uuid::Uuid;
 
 /// Columns of a [`StrategyRecord`].
 const COLUMNS: &str = "id, name, description, strategy_type, pool_address, config, is_active, \
-                       created_at, updated_at";
+                       pnl_start, pnl_scope, created_at, updated_at";
 
 /// Database record of a strategy.
 #[derive(Debug, Clone, FromRow)]
@@ -25,6 +26,10 @@ pub struct StrategyRecord {
     pub config: serde_json::Value,
     /// Whether it must be running.
     pub is_active: bool,
+    /// PnL in USD that the pool had when it was started, once it is known.
+    pub pnl_start: Option<Decimal>,
+    /// Whose positions `pnl_start` counts.
+    pub pnl_scope: Option<String>,
     /// Creation time.
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// Time of the last change.
@@ -95,7 +100,8 @@ impl StrategyRepository {
         Ok(())
     }
 
-    /// Replaces the configuration of a strategy. It keeps running, or stopped.
+    /// Replaces the configuration of a strategy. It keeps running, or stopped. Its PnL
+    /// starts again if it manages other positions.
     ///
     /// Returns `false` if it does not exist.
     ///
@@ -107,7 +113,9 @@ impl StrategyRepository {
             r#"
             UPDATE strategies
             SET name = $2, description = $3, strategy_type = $4, pool_address = $5, config = $6,
-                updated_at = $7
+                updated_at = $7,
+                pnl_start = CASE WHEN pool_address = $5 AND config->'dry_run' = $6->'dry_run'
+                                 THEN pnl_start END
             WHERE id = $1
             "#,
         )
@@ -123,7 +131,7 @@ impl StrategyRepository {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Marks a strategy as active or not.
+    /// Marks a strategy as active or not. Its PnL starts again when it is activated.
     ///
     /// Returns `false` if it does not exist or was already like that.
     ///
@@ -132,7 +140,8 @@ impl StrategyRepository {
     /// manages the same pool.
     pub async fn set_active(&self, id: Uuid, active: bool) -> Result<bool, sqlx::Error> {
         let result = sqlx::query(
-            "UPDATE strategies SET is_active = $2, updated_at = NOW() \
+            "UPDATE strategies SET is_active = $2, updated_at = NOW(), \
+                                   pnl_start = CASE WHEN $2 THEN NULL ELSE pnl_start END \
              WHERE id = $1 AND is_active <> $2",
         )
         .bind(id)
@@ -140,6 +149,33 @@ impl StrategyRepository {
         .execute(self.pool.as_ref())
         .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Saves the PnL that the pool had when the strategy was started, if it is not known
+    /// yet or it is of another `scope`, and returns the saved one. `None` if the strategy
+    /// changed since then.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub async fn start_pnl(
+        &self,
+        id: Uuid,
+        version: chrono::DateTime<chrono::Utc>,
+        scope: &str,
+        pnl: Decimal,
+    ) -> Result<Option<Decimal>, sqlx::Error> {
+        sqlx::query_scalar(
+            "UPDATE strategies \
+             SET pnl_start = CASE WHEN pnl_scope = $4 THEN COALESCE(pnl_start, $3) ELSE $3 END, \
+                 pnl_scope = $4 \
+             WHERE id = $1 AND updated_at = $2 RETURNING pnl_start",
+        )
+        .bind(id)
+        .bind(version)
+        .bind(pnl)
+        .bind(scope)
+        .fetch_optional(self.pool.as_ref())
+        .await
     }
 
     /// Deletes a strategy. Returns `false` if it does not exist.

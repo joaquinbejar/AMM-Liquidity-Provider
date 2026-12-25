@@ -109,11 +109,19 @@ export default function PositionDetail() {
                   <span className="text-green-500">{formatUSD(position.pnl.pending_fees_usd)}</span>
                 </div>
                 <div className="flex justify-between">
+                  <span className="text-muted-foreground">Rewards Earned</span>
+                  <span className="text-green-500">{formatUSD(position.pnl.rewards_earned_usd)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Pending Rewards</span>
+                  <span className="text-green-500">{formatUSD(position.pnl.pending_rewards_usd)}</span>
+                </div>
+                <div className="flex justify-between">
                   <span className="text-muted-foreground">Impermanent Loss</span>
                   <span className="text-yellow-500">{formatPercent(position.pnl.il_pct)}</span>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  PnL, earned fees and IL count since{' '}
+                  PnL, earned fees, rewards and IL count since{' '}
                   {position.pnl.tracked_since ? `${formatDate(position.pnl.tracked_since)}, when` : 'the moment when'}{' '}
                   tracking started or the liquidity last changed.
                   {position.pnl.valued_at && ` Prices from ${formatDate(position.pnl.valued_at)}.`}

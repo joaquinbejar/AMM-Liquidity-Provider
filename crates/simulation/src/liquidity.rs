@@ -29,11 +29,30 @@ impl LiquidityModel for ConstantLiquidity {
     }
 }
 
+/// Active liquidity of each step, whatever the price of the simulation. After the last
+/// one, it does not change.
+#[derive(Debug, Clone)]
+pub struct HistoricalLiquidity(pub Vec<Decimal>);
+
+impl LiquidityModel for HistoricalLiquidity {
+    fn liquidity(&self, step: usize, _price: Decimal) -> Decimal {
+        let known = self.0.get(step).or(self.0.last());
+        known.copied().unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clmm_lp_domain::prelude::{Price, PriceRange, RangePosition};
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn the_last_liquidity_does_not_change() {
+        let history = HistoricalLiquidity(vec![dec!(5), dec!(7)]);
+        let at = |step| history.liquidity(step, Decimal::ONE);
+        assert_eq!((at(0), at(1), at(9)), (dec!(5), dec!(7), dec!(7)));
+    }
 
     #[test]
     fn raw_liquidity_uses_the_same_units_as_positions() {

@@ -5,12 +5,18 @@ use crate::models::{CreateStrategyRequest, StrategyParameters, StrategyResponse}
 use async_trait::async_trait;
 use chrono::{DateTime, SubsecRound, Utc};
 use clmm_lp_data::prelude::{
-    BaselineRepository, Database, LeaderLock, OperationRecord, OperationRepository, StrategyRecord,
+    BaselineRepository, Database, DecisionRepository, LeaderLock, OperationRecord,
+    OperationRepository, StrategyRecord,
 };
-use clmm_lp_execution::prelude::{BaselineStore, Operation, OperationStore, PnLBaseline};
+use clmm_lp_execution::prelude::{
+    BaselineStore, DecisionRecord, Operation, OperationStore, PnLBaseline, PoolTotals, RealizedPnL,
+    StrategyJournal,
+};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use solana_sdk::pubkey::Pubkey;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::timeout;
@@ -67,6 +73,11 @@ pub struct Strategy {
     pub settings: CreateStrategyRequest,
     /// Whether it must be running.
     pub running: bool,
+    /// PnL in USD that its pool had when it was started. `None` until its first
+    /// evaluation.
+    pub pnl_start: Option<Decimal>,
+    /// Whose positions `pnl_start` counts. See [`pnl_scope`].
+    pub pnl_scope: Option<String>,
     /// Creation time.
     pub created_at: DateTime<Utc>,
     /// Time of the last change.
@@ -82,6 +93,8 @@ impl Strategy {
             id: Uuid::new_v4(),
             settings,
             running: false,
+            pnl_start: None,
+            pnl_scope: None,
             created_at: now,
             updated_at: now,
         }
@@ -134,6 +147,8 @@ impl TryFrom<StrategyRecord> for Strategy {
                 dry_run: config.dry_run,
             },
             running: record.is_active,
+            pnl_start: record.pnl_start,
+            pnl_scope: record.pnl_scope,
             created_at: record.created_at,
             updated_at: record.updated_at,
         })
@@ -155,6 +170,8 @@ impl From<&Strategy> for StrategyRecord {
                 dry_run: settings.dry_run,
             }),
             is_active: strategy.running,
+            pnl_start: strategy.pnl_start,
+            pnl_scope: strategy.pnl_scope.clone(),
             created_at: strategy.created_at,
             updated_at: strategy.updated_at,
         }
@@ -268,6 +285,11 @@ impl StrategyStore {
                     return Err(StoreError::PoolTaken);
                 }
                 Ok(strategies.get_mut(&id).map(|strategy| {
+                    // Its PnL starts again if it manages other positions
+                    let manages = |s: &CreateStrategyRequest| (s.pool_address.clone(), s.dry_run);
+                    if manages(&strategy.settings) != manages(&settings) {
+                        strategy.pnl_start = None;
+                    }
                     strategy.settings = settings;
                     strategy.updated_at = now();
                     strategy.clone()
@@ -304,6 +326,9 @@ impl StrategyStore {
                 }
                 if let Some(strategy) = strategies.get_mut(&id) {
                     strategy.running = running;
+                    if running {
+                        strategy.pnl_start = None;
+                    }
                     strategy.updated_at = now();
                 }
                 Ok(true)
@@ -311,6 +336,38 @@ impl StrategyStore {
             Self::Postgres { database, .. } => {
                 Ok(database.strategies().set_active(id, running).await?)
             }
+        }
+    }
+
+    /// Saves the PnL that the pool had when a strategy was started, if it is not known
+    /// yet or it is of another `scope`, and returns the saved one. `None` if the strategy
+    /// changed since `version`.
+    ///
+    /// # Errors
+    /// Returns an error if the database fails.
+    pub async fn start_pnl(
+        &self,
+        id: Uuid,
+        version: DateTime<Utc>,
+        scope: &str,
+        pnl: Decimal,
+    ) -> Result<Option<Decimal>, StoreError> {
+        match self {
+            Self::Memory(strategies) => {
+                let mut strategies = strategies.write().await;
+                let strategy = strategies.get_mut(&id);
+                Ok(strategy.filter(|s| s.updated_at == version).map(|s| {
+                    if s.pnl_scope.as_deref() != Some(scope) {
+                        s.pnl_scope = Some(scope.to_string());
+                        s.pnl_start = None;
+                    }
+                    *s.pnl_start.get_or_insert(pnl)
+                }))
+            }
+            Self::Postgres { database, .. } => Ok(database
+                .strategies()
+                .start_pnl(id, version, scope, pnl)
+                .await?),
         }
     }
 
@@ -380,7 +437,105 @@ fn is_taken(strategies: &HashMap<Uuid, Strategy>, id: Uuid, pool: &str) -> bool 
         .any(|s| s.id != id && s.running && s.settings.pool_address == pool)
 }
 
-/// PnL baselines in PostgreSQL.
+/// Decisions of each strategy kept in memory.
+const MEMORY_DECISIONS: usize = 500;
+
+/// Decisions of the strategies, in PostgreSQL or in memory.
+pub enum DecisionStore {
+    /// Lost on restart.
+    Memory(Mutex<HashMap<Uuid, VecDeque<DecisionRecord>>>),
+    /// Shared by every replica.
+    Postgres(DecisionRepository),
+}
+
+impl DecisionStore {
+    /// Creates a store in the database, or in memory without one.
+    #[must_use]
+    pub fn new(database: Option<&Database>) -> Self {
+        match database {
+            Some(database) => Self::Postgres(database.decisions()),
+            None => Self::Memory(Mutex::default()),
+        }
+    }
+
+    /// Saves a decision, replacing the one with the same identifier.
+    ///
+    /// # Errors
+    /// Returns an error if the database fails.
+    pub async fn save(&self, strategy: Uuid, decision: &DecisionRecord) -> anyhow::Result<()> {
+        match self {
+            Self::Memory(decisions) => {
+                let mut decisions = decisions.lock().await;
+                let decisions = decisions.entry(strategy).or_default();
+                decisions.retain(|d| d.id != decision.id);
+                decisions.push_front(decision.clone());
+                decisions.truncate(MEMORY_DECISIONS);
+            }
+            Self::Postgres(repository) => {
+                let value = serde_json::to_value(decision)?;
+                repository
+                    .save(decision.id, strategy, decision.last_at, &value)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the last decisions of a strategy, newest first.
+    ///
+    /// # Errors
+    /// Returns an error if the database fails.
+    pub async fn recent(&self, strategy: Uuid, limit: u32) -> anyhow::Result<Vec<DecisionRecord>> {
+        match self {
+            Self::Memory(decisions) => {
+                let decisions = decisions.lock().await;
+                let decisions = decisions.get(&strategy).into_iter().flatten();
+                Ok(decisions.take(limit as usize).cloned().collect())
+            }
+            Self::Postgres(repository) => {
+                let decisions = repository.find_recent(strategy, limit).await?;
+                let decisions = decisions.into_iter().map(serde_json::from_value);
+                Ok(decisions.collect::<Result<_, _>>()?)
+            }
+        }
+    }
+}
+
+/// Whose positions count for the PnL of a strategy: the ones of a wallet, or all of them
+/// in dry run. What a simulation lost must not close real positions.
+pub(crate) fn pnl_scope(owner: Option<Pubkey>) -> String {
+    owner.map_or_else(|| "dry run".to_string(), |wallet| wallet.to_string())
+}
+
+/// Journal of a strategy, as it was when its executor started.
+pub(crate) struct Journal {
+    pub strategies: Arc<StrategyStore>,
+    pub decisions: Arc<DecisionStore>,
+    pub id: Uuid,
+    pub version: DateTime<Utc>,
+    pub scope: String,
+}
+
+#[async_trait]
+impl StrategyJournal for Journal {
+    async fn record(&self, decision: &DecisionRecord) -> anyhow::Result<()> {
+        self.decisions.save(self.id, decision).await
+    }
+
+    async fn starting_pnl(&self, current: Decimal) -> anyhow::Result<Decimal> {
+        self.strategies
+            .start_pnl(self.id, self.version, &self.scope, current)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("the strategy changed, and it will start again"))
+    }
+
+    async fn halt(&self) -> anyhow::Result<()> {
+        self.strategies.set_running(self.id, false).await?;
+        Ok(())
+    }
+}
+
+/// PnL of the positions in PostgreSQL.
 pub(crate) struct DatabaseBaselines(pub BaselineRepository);
 
 #[async_trait]
@@ -405,6 +560,22 @@ impl BaselineStore for DatabaseBaselines {
 
     async fn remove(&self, position: &Pubkey) -> anyhow::Result<()> {
         Ok(self.0.delete(&position.to_string()).await?)
+    }
+
+    async fn record(&self, result: &RealizedPnL) -> anyhow::Result<()> {
+        let (position, pool) = (result.position.to_string(), result.pool.to_string());
+        let period = (result.since, result.until);
+        let value = serde_json::to_value(result)?;
+        Ok(self
+            .0
+            .insert_result(&position, &pool, period, &value)
+            .await?)
+    }
+
+    async fn realized(&self, pool: &Pubkey) -> anyhow::Result<Vec<RealizedPnL>> {
+        let results = self.0.find_results(&pool.to_string()).await?;
+        let results = results.into_iter().map(serde_json::from_value);
+        Ok(results.collect::<Result<_, _>>()?)
     }
 }
 
@@ -459,8 +630,12 @@ impl OperationStore for DatabaseOperations {
         Ok(self.0.rebalanced_at(&position.to_string()).await?)
     }
 
-    async fn totals(&self, pool: &Pubkey) -> anyhow::Result<(u32, u64)> {
-        let (rebalances, lamports) = self.0.totals(&pool.to_string()).await?;
-        Ok((rebalances.try_into()?, lamports.try_into()?))
+    async fn totals(&self, pool: &Pubkey) -> anyhow::Result<PoolTotals> {
+        let (rebalances, lamports, cost_usd) = self.0.totals(&pool.to_string()).await?;
+        Ok(PoolTotals {
+            rebalances: rebalances.try_into()?,
+            fee_lamports: lamports.try_into()?,
+            cost_usd,
+        })
     }
 }

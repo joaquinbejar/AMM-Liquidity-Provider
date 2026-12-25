@@ -142,6 +142,7 @@ mod tests {
             steps_since_rebalance: 5,
             current_il_pct: dec!(-0.02), // 2% IL
             total_fees_earned: dec!(50),
+            net_pnl: dec!(0),
         }
     }
 

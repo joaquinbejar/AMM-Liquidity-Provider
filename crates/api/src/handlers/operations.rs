@@ -1,11 +1,12 @@
 //! Operation handlers.
 
 use crate::error::{ApiError, ApiResult, ErrorResponse};
-use crate::models::{ListOperationsResponse, OperationResponse};
+use crate::models::{ActionResponse, ListOperationsResponse, OperationResponse};
 use crate::state::AppState;
 use axum::{
     Json,
     extract::{Path, Query, State},
+    http::StatusCode,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -66,4 +67,39 @@ pub async fn get_operation(
         .map_err(ApiError::from_store)?
         .ok_or_else(not_found)?;
     Ok(Json(OperationResponse::from(&operation)))
+}
+
+/// Continue a rebalance that failed after closing its position. It opens the new one
+/// with the tokens that it left in the wallet.
+#[utoipa::path(
+    post,
+    path = "/operations/{id}/retry",
+    tag = "Operations",
+    params(
+        ("id" = String, Path, description = "Operation ID")
+    ),
+    responses(
+        (status = 202, description = "Operation started again", body = ActionResponse),
+        (status = 404, description = "Operation not found", body = ErrorResponse),
+        (status = 422, description = "It cannot continue", body = ErrorResponse)
+    )
+)]
+pub async fn retry_operation(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<(StatusCode, Json<ActionResponse>)> {
+    let not_found = || ApiError::not_found("Operation not found");
+    let id: Uuid = id.parse().map_err(|_| not_found())?;
+    let found = state.operator.store().get(id).await;
+    found.map_err(ApiError::from_store)?.ok_or_else(not_found)?;
+    let operation = state.operator.retry(id).await?;
+    state.supervisor.wake();
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(ActionResponse {
+            message: format!("Operation {} started again", operation.request.kind()),
+            operation: Some(OperationResponse::from(&operation)),
+        }),
+    ))
 }

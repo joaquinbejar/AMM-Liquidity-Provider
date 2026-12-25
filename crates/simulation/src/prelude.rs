@@ -15,7 +15,7 @@ pub use crate::engine::{SimulationError, SimulationOutcome, simulate};
 pub use crate::event::{EventData, EventLog, SimulationEvent, SimulationEventType};
 
 // Liquidity models
-pub use crate::liquidity::{ConstantLiquidity, LiquidityModel};
+pub use crate::liquidity::{ConstantLiquidity, HistoricalLiquidity, LiquidityModel};
 
 // Monte Carlo
 pub use crate::monte_carlo::{AggregateResult, MonteCarlo};
