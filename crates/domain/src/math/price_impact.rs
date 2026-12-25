@@ -23,20 +23,38 @@ pub fn estimate_price_impact_constant_product(amount_in: Decimal, reserve_in: De
     if amount_in <= Decimal::ZERO {
         return Decimal::ZERO;
     }
-    reserve_in
-        .checked_add(amount_in)
-        .map_or(Decimal::ONE, |total| amount_in / total)
+    match reserve_in.checked_add(amount_in) {
+        Some(total) => amount_in / total,
+        // The same division, with numbers that fit
+        None => {
+            let amount_in = amount_in / Decimal::TEN;
+            amount_in / (reserve_in / Decimal::TEN + amount_in)
+        }
+    }
 }
 
 /// Virtual reserve of the token being sold: L / sqrt(P) for token A, L * sqrt(P) for token B.
+///
+/// Reserves that do not fit in a `Decimal` are its maximum. Returns `None` if the
+/// price is not valid.
 fn virtual_reserve(liquidity: u128, price: Decimal, a_to_b: bool) -> Option<Decimal> {
-    let liquidity = Decimal::from_u128(liquidity)?;
-    let sqrt_price = sqrt(price)?;
-    if a_to_b {
+    const SCALE: u64 = 1_000_000_000_000;
+    let sqrt_price = sqrt(price).filter(|sqrt_price| !sqrt_price.is_zero())?;
+    // A `u128` can be larger than the maximum of `Decimal`
+    let (liquidity, scale) = match Decimal::from_u128(liquidity) {
+        Some(liquidity) => (liquidity, Decimal::ONE),
+        None => (
+            Decimal::from_u128(liquidity / u128::from(SCALE))?,
+            Decimal::from(SCALE),
+        ),
+    };
+    let reserve = if a_to_b {
         liquidity.checked_div(sqrt_price)
     } else {
         liquidity.checked_mul(sqrt_price)
-    }
+    };
+    let reserve = reserve.and_then(|reserve| reserve.checked_mul(scale));
+    Some(reserve.unwrap_or(Decimal::MAX))
 }
 
 /// Estimates the price impact of a swap in a concentrated liquidity pool.
@@ -184,10 +202,11 @@ mod tests {
             estimate_price_impact_clmm(dec!(1000), liquidity, dec!(4), dec!(0.003), true)
         };
         assert_eq!(impact(0), dec!(1));
-        assert_eq!(impact(u128::MAX), dec!(1));
+        // The more liquidity, the less impact
+        assert!(impact(u128::MAX) < dec!(0.000001));
         assert_eq!(
             estimate_price_impact_constant_product(Decimal::MAX, Decimal::MAX),
-            dec!(1)
+            dec!(0.5)
         );
         assert_eq!(
             calculate_execution_price(dec!(4), dec!(1), true),

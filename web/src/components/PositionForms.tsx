@@ -241,8 +241,9 @@ export function IncreaseForm({ position, onDone }: { position: Position; onDone:
 
 export function DecreaseForm({ position, onDone }: { position: Position; onDone: () => void }) {
   const [percent, setPercent] = useState('50')
+  const [operationId] = useState(newId)
   const decrease = useAction(
-    () => decreasePosition(position.address, { liquidity_pct: percent }),
+    () => decreasePosition(position.address, { liquidity_pct: percent, operation_id: operationId }),
     { refresh: ['position', 'positions', 'operations'], onSuccess: onDone },
   )
   return (

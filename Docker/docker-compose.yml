@@ -3,6 +3,13 @@
 services:
   postgres:
     image: postgres:18
+    # Alloy finds the logs by this tag
+    logging:
+      driver: json-file
+      options:
+        tag: clmm-postgres
+        max-size: 10m
+        max-file: "3"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-clmm_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
@@ -39,6 +46,13 @@ services:
   # is its proxy
   api:
     image: ${REGISTRY:-ghcr.io}/${REPO:-joaquinbejar/clmm-liquidity-provider}/api:${VERSION:-latest}
+    # Alloy finds the logs by this tag
+    logging:
+      driver: json-file
+      options:
+        tag: clmm-api
+        max-size: 10m
+        max-file: "3"
     build:
       context: ..
       dockerfile: Docker/api.Dockerfile
@@ -99,6 +113,13 @@ services:
 
   web:
     image: ${REGISTRY:-ghcr.io}/${REPO:-joaquinbejar/clmm-liquidity-provider}/web:${VERSION:-latest}
+    # Alloy finds the logs by this tag
+    logging:
+      driver: json-file
+      options:
+        tag: clmm-web
+        max-size: 10m
+        max-file: "3"
     build:
       context: ..
       dockerfile: Docker/web.Dockerfile

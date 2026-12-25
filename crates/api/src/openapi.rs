@@ -8,8 +8,8 @@ use crate::models::{
     IncreaseRequest, ListOperationsResponse, ListPoolsResponse, ListPositionsResponse,
     ListStrategiesResponse, MessageResponse, OpenPositionRequest, OperationResponse, PnLResponse,
     PoolResponse, PoolStateResponse, PortfolioAnalyticsResponse, PositionResponse,
-    RebalanceRequest, SimulationRequest, SimulationResponse, StrategyPerformanceResponse,
-    StrategyResponse,
+    RebalanceRequest, RepeatableDecreaseRequest, SimulationRequest, SimulationResponse,
+    StrategyPerformanceResponse, StrategyResponse,
 };
 use utoipa::OpenApi;
 
@@ -91,6 +91,7 @@ use utoipa::OpenApi;
             OpenPositionRequest,
             IncreaseRequest,
             DecreaseRequest,
+            RepeatableDecreaseRequest,
             RebalanceRequest,
             ActionResponse,
             CloseAllResponse,

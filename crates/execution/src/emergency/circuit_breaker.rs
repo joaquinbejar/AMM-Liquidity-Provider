@@ -147,6 +147,9 @@ impl CircuitBreaker {
     }
 
     /// Checks if a loss exceeds the threshold.
+    ///
+    /// The sign is ignored, because losses can be written both ways: do not call it
+    /// with a gain.
     pub async fn check_loss(&self, loss_pct: Decimal) -> bool {
         if loss_pct.abs() > self.config.max_loss_pct {
             self.trip(&format!("loss exceeded threshold: {}%", loss_pct))

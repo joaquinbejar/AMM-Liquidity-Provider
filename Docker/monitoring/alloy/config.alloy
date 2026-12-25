@@ -1,4 +1,4 @@
-// Sends the system logs to Loki
+// Sends the logs of the system and of the containers to Loki
 
 local.file_match "varlogs" {
   path_targets = [{ __path__ = "/var/log/*log", job = "varlogs" }]
@@ -6,6 +6,41 @@ local.file_match "varlogs" {
 
 loki.source.file "varlogs" {
   targets    = local.file_match.varlogs.targets
+  forward_to = [loki.write.default.receiver]
+}
+
+local.file_match "containers" {
+  path_targets = [{ __path__ = "/var/lib/docker/containers/*/*-json.log", job = "containers" }]
+}
+
+loki.source.file "containers" {
+  targets       = local.file_match.containers.targets
+  forward_to    = [loki.process.containers.receiver]
+  tail_from_end = true
+}
+
+// Only the containers of ../docker-compose.yml have this tag
+loki.process "containers" {
+  stage.json {
+    expressions = { service = "attrs.tag", output = "log", stream = "stream", time = "time" }
+  }
+  stage.labels {
+    values = { service = "", stream = "" }
+  }
+  stage.match {
+    selector = "{service!~\"clmm-.+\"}"
+    action   = "drop"
+  }
+  stage.timestamp {
+    source = "time"
+    format = "RFC3339Nano"
+  }
+  stage.label_drop {
+    values = ["filename"]
+  }
+  stage.output {
+    source = "output"
+  }
   forward_to = [loki.write.default.receiver]
 }
 

@@ -1,7 +1,7 @@
 # Makefile for common tasks in a Rust project
 # Detect current branch
 CURRENT_BRANCH := $(shell git rev-parse --abbrev-ref HEAD)
-ZIP_NAME = OrderBook-rs.zip
+ZIP_NAME = CLMM-Liquidity-Provider.zip
 # Extra flags for cargo; CI sets CARGO_FLAGS=--locked
 CARGO_FLAGS ?=
 
@@ -27,12 +27,12 @@ test:
 # Format the code
 .PHONY: fmt
 fmt:
-	cargo +stable fmt --all
+	cargo fmt --all
 
 # Check formatting
 .PHONY: fmt-check
 fmt-check:
-	cargo +stable fmt --all --check
+	cargo fmt --all --check
 
 # Run Clippy for linting
 .PHONY: lint
@@ -146,10 +146,6 @@ git-log:
 create-doc:
 	cargo doc --no-deps --document-private-items
 
-.PHONY: check-spanish
-check-spanish:
-	cd scripts && python3 spanish.py ../src && cd ..
-
 .PHONY: zip
 zip:
 	@echo "Creating $(ZIP_NAME) without any 'target' directories, 'Cargo.lock', and hidden files..."
@@ -160,35 +156,6 @@ zip:
 		! -name ".*" \
 		| zip -@ $(ZIP_NAME)
 	@echo "$(ZIP_NAME) created successfully."
-
-
-.PHONY: check-cargo-criterion
-check-cargo-criterion:
-	@command -v cargo-criterion > /dev/null || (echo "Installing cargo-criterion..."; cargo install cargo-criterion)
-
-.PHONY: bench
-bench: check-cargo-criterion
-	cargo criterion --output-format=quiet
-
-.PHONY: bench-show
-bench-show:
-	open target/criterion/reports/index.html
-
-.PHONY: bench-save
-bench-save: check-cargo-criterion
-	cargo criterion --output-format quiet --history-id v0.4.6 --history-description "Version 0.3.2 baseline"
-
-.PHONY: bench-compare
-bench-compare: check-cargo-criterion
-	cargo criterion --output-format verbose
-
-.PHONY: bench-json
-bench-json: check-cargo-criterion
-	cargo criterion --message-format json
-
-.PHONY: bench-clean
-bench-clean:
-	rm -rf target/criterion
 
 
 .PHONY: workflow-coverage

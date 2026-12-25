@@ -148,7 +148,7 @@ graph TD
 
 ## 📅 Roadmap & Status
 
-The project is being built in incremental phases. **Current version: 0.3.1**
+The project is being built in incremental phases. **Current version: 0.3.2**
 
 | Phase | Name | Status | Notes |
 |-------|------|--------|-------|
@@ -501,7 +501,7 @@ A strategy manages every tracked position of its pool, and only one can run in e
 ## 🔒 Security Considerations
 
 - **Dry Run Mode**: On by default (`DRY_RUN`), and it always wins over the setting of each strategy
-- **Authentication**: Only the health probes are public. Changing anything requires the `execute` role
+- **Authentication**: Only the health probes and the API documentation (`/docs`) are public. Changing anything requires the `execute` role
 - **CORS**: Closed by default. List allowed origins in `API_CORS_ORIGINS`
 - **Wallet Files**: Rejected if other users can read them (use `chmod 600`)
 - **API Keys**: Never commit API keys or secrets to version control

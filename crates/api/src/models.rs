@@ -68,6 +68,19 @@ pub struct DecreaseRequest {
     pub slippage_tolerance_bps: u16,
 }
 
+/// [`DecreaseRequest`] that can be repeated.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RepeatableDecreaseRequest {
+    /// What to remove.
+    #[serde(flatten)]
+    pub decrease: DecreaseRequest,
+    /// Identifier for the operation, chosen by the client. Repeating a request with
+    /// the same one does not repeat the operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub operation_id: Option<Uuid>,
+}
+
 /// Request to rebalance a position.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RebalanceRequest {
@@ -831,5 +844,28 @@ impl MessageResponse {
         Self {
             message: message.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_decrease_can_have_an_identifier() {
+        let read = |json| serde_json::from_str::<RepeatableDecreaseRequest>(json).unwrap();
+
+        let old = read(r#"{"liquidity_pct": "12.5"}"#);
+        assert_eq!(old.decrease.liquidity_pct, Decimal::new(125, 1));
+        assert_eq!(old.decrease.slippage_tolerance_bps, DEFAULT_SLIPPAGE_BPS);
+        assert_eq!(old.operation_id, None);
+
+        let id = Uuid::new_v4();
+        let new = read(&format!(
+            r#"{{"liquidity_pct": 50, "slippage_tolerance_bps": 10, "operation_id": "{id}"}}"#
+        ));
+        assert_eq!(new.decrease.liquidity_pct, Decimal::from(50));
+        assert_eq!(new.decrease.slippage_tolerance_bps, 10);
+        assert_eq!(new.operation_id, Some(id));
     }
 }

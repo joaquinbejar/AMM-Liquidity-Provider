@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
-import { getApiKey, setApiKey as storeApiKey } from '@/lib/auth'
+import { getApiKey, setApiKey as storeApiKey, isValidKey } from '@/lib/auth'
 import { connectWebSockets } from '@/lib/websocket'
 
 export default function Settings() {
@@ -42,6 +42,11 @@ export default function Settings() {
               placeholder="Enter your API key"
               className="w-full px-3 py-2 rounded-md border bg-background"
             />
+            {!isValidKey(apiKey.trim()) && (
+              <p role="alert" className="text-sm text-yellow-500">
+                Keys only have letters, numbers, - and _. Copy it again, without spaces or quotes.
+              </p>
+            )}
           </div>
         </CardContent>
       </Card>

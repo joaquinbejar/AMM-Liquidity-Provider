@@ -18,8 +18,9 @@ pub use crate::models::{
     ListOperationsResponse, ListPoolsResponse, ListPositionsResponse, ListStrategiesResponse,
     MessageResponse, OpenPositionRequest, OperationResponse, PnLResponse, PoolResponse,
     PoolStateResponse, PortfolioAnalyticsResponse, PositionResponse, PositionStatus,
-    RebalanceRequest, ServiceStatus, SimulationRequest, SimulationResponse, StrategyParameters,
-    StrategyPerformanceResponse, StrategyResponse, StrategyType, SuccessResponse, TokenResponse,
+    RebalanceRequest, RepeatableDecreaseRequest, ServiceStatus, SimulationRequest,
+    SimulationResponse, StrategyParameters, StrategyPerformanceResponse, StrategyResponse,
+    StrategyType, SuccessResponse, TokenResponse,
 };
 
 // Server

@@ -165,6 +165,8 @@ services:
     volumes:
       - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
       - /var/log:/var/log:ro
+      # With the logs of every container. It only sends the ones of this project
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
       - alloy_data:/var/lib/alloy/data
     command: run --storage.path=/var/lib/alloy/data /etc/alloy/config.alloy
     networks:

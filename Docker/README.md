@@ -132,6 +132,9 @@ printf '%s' '<key>' > prometheus/api_key
 docker compose --env-file ../.env -f docker-compose.monitoring.yml up -d
 ```
 
+The logs of the containers are in Grafana, in Explore: choose Loki and
+`{service="clmm-api"}`. Alloy reads them from `/var/lib/docker/containers`.
+
 Set a channel in `alertmanager/alertmanager.yml` to get the alerts. In Swarm, change
 `api` to `tasks.api` in `prometheus/prometheus.yml`.
 

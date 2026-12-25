@@ -884,6 +884,14 @@ export interface components {
              */
             slippage_tolerance_bps?: number;
         };
+        /** @description [`DecreaseRequest`] that can be repeated. */
+        RepeatableDecreaseRequest: components["schemas"]["DecreaseRequest"] & {
+            /**
+             * @description Identifier for the operation, chosen by the client. Repeating a request with
+             *     the same one does not repeat the operation.
+             */
+            operation_id?: string | null;
+        };
         /**
          * @description Service status.
          * @enum {string}
@@ -1711,7 +1719,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["DecreaseRequest"];
+                "application/json": components["schemas"]["RepeatableDecreaseRequest"];
             };
         };
         responses: {
