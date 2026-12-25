@@ -187,6 +187,8 @@ pub struct PositionMonitor {
     wake: Notify,
     /// Configuration.
     config: MonitorConfig,
+    /// Two updates at once could apply an old snapshot after a new one.
+    updating: Mutex<()>,
 }
 
 impl PositionMonitor {
@@ -200,6 +202,7 @@ impl PositionMonitor {
             pnl_tracker: Mutex::new(PnLTracker::new()),
             baselines: Arc::new(MemoryBaselineStore::default()),
             updated_at: RwLock::default(),
+            updating: Mutex::default(),
             leader: Arc::new(AtomicBool::new(true)),
             rules: Mutex::new(RulesEngine::from_config(&config)),
             notifiers: MultiNotifier::new(),
@@ -269,6 +272,7 @@ impl PositionMonitor {
         let address: Pubkey = position_address
             .parse()
             .context("Invalid position address")?;
+        let _updating = self.updating.lock().await;
         self.refresh(&[(address, None)]).await?;
 
         info!(position = position_address, "Added position to monitor");
@@ -359,6 +363,7 @@ impl PositionMonitor {
     /// # Errors
     /// Returns an error if any wallet or position failed. The rest are updated.
     pub async fn update_all(&self) -> anyhow::Result<()> {
+        let _updating = self.updating.lock().await;
         let mut errors = Vec::new();
 
         // Positions added by hand, or found before
@@ -493,7 +498,16 @@ impl PositionMonitor {
             let mut tracker = self.pnl_tracker.lock().await;
             tracker.restore(saved.clone());
             // Their last values are still better
-            snapshots.retain(|snapshot| !tracker.is_old(snapshot));
+            let positions = self.positions.read().await;
+            snapshots.retain(|snapshot| {
+                let old = tracker.is_old(snapshot);
+                let address = snapshot.position.address;
+                if old && !positions.contains_key(&address) {
+                    // After a restart there are no last values: the PnL is not complete
+                    errors.push(format!("position {address}: the RPC node is behind"));
+                }
+                !old
+            });
         }
 
         let prices = match self.fetch_prices(&snapshots).await {

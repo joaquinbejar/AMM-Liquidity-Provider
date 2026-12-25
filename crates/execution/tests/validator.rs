@@ -420,6 +420,19 @@ async fn a_rebalance_can_be_cancelled_and_retried() -> Result<()> {
     );
     assert!(!setup.exists(&position).await);
 
+    // Another operation closed the position first
+    let mut late = closed.clone();
+    late.id = Uuid::new_v4();
+    late.status = OperationStatus::Running;
+    late.step = Step::Close;
+    late.attempts = 2;
+    assert!(setup.store.create(&late).await?);
+    let waiting = operator.run(late.id).await?;
+    assert_eq!(waiting.status, OperationStatus::Running, "{waiting:?}");
+    let late = operator.run(late.id).await?;
+    assert_eq!(late.status, OperationStatus::Done, "{late:?}");
+    assert_eq!(late.signatures.len(), 1);
+
     // A rebalance that failed with its tokens in the wallet can continue
     let opened = setup.execute(open(1)).await?;
     let position = opened.new_position.context("no position")?;

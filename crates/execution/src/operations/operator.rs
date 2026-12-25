@@ -490,7 +490,19 @@ impl Operator {
                 Step::Close,
                 OperationRequest::Close { position } | OperationRequest::Rebalance { position, .. },
             ) => {
-                let mint = self.position(position).await?.mint;
+                let mint = match self.position(position).await {
+                    Ok(position) => position.mint,
+                    // Another operation can have closed it. Not at once: an RPC node that is
+                    // behind does not have a position that was just opened
+                    Err(e)
+                        if operation.closing
+                            && operation.attempts >= FIRST_ATTEMPTS
+                            && e.is::<AccountNotFound>() =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 self.actions.close(owner, &mint, slippage).await?
             }
             (Step::Finished, _) => return Ok(None),
