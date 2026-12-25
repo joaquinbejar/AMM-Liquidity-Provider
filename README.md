@@ -148,7 +148,7 @@ graph TD
 
 ## 📅 Roadmap & Status
 
-The project is being built in incremental phases. **Current version: 0.3.2**
+The project is being built in incremental phases. **Current version: 0.3.3**
 
 | Phase | Name | Status | Notes |
 |-------|------|--------|-------|
