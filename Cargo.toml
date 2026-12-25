@@ -41,7 +41,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "bigdecimal", "rust_decimal", "json", "macros", "migrate"] }
 # Keep on the 4.4 line: 4.5 moved to solana-transaction 6, which does not match
 # the solana-transaction 5 types re-exported by solana-sdk 5.
-solana-client = "~4.4.1"
+solana-client = "~4.5.2"
 solana-sdk = "5.0"
 # The client uses Solana 3 types: only clmm-lp-protocols depends on it, and it
 # converts every key by its bytes.
