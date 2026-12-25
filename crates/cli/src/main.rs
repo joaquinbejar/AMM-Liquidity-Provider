@@ -15,7 +15,7 @@ use prettytable::{Table, row};
 use std::env;
 
 #[derive(Parser)]
-#[command(name = "clmm-lp-cli")]
+#[command(name = "clmm-lp-cli", version)]
 #[command(about = "CLMM Liquidity Provider Strategy Optimizer CLI", long_about = None)]
 struct Cli {
     #[command(subcommand)]

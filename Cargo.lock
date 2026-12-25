@@ -1016,7 +1016,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "clmm-lp-api"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "clmm-lp-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1072,7 +1072,7 @@ dependencies = [
 
 [[package]]
 name = "clmm-lp-data"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "clmm-lp-domain"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "primitive-types",
  "rust_decimal",
@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "clmm-lp-execution"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1131,7 +1131,7 @@ dependencies = [
 
 [[package]]
 name = "clmm-lp-optimization"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clmm-lp-domain",
  "clmm-lp-simulation",
@@ -1141,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "clmm-lp-protocols"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "orca_whirlpools",
@@ -1160,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "clmm-lp-simulation"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clmm-lp-domain",
  "rand 0.10.5",

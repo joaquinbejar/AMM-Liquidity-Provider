@@ -36,3 +36,8 @@ pub trait MarketDataProvider {
         resolution: u64, // seconds
     ) -> Result<Vec<PriceCandle>>;
 }
+
+/// Compiles the examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeExamples;

@@ -1,13 +1,15 @@
 [package]
 name = "clmm-lp-cli"
-version = "0.3.0"
+version = "0.3.1"
 authors = { workspace = true }
 edition = "2024"
 license = { workspace = true }
 repository = { workspace = true }
-homepage = { workspace = true }
-documentation = { workspace = true }
-description = { workspace = true }
+documentation = "https://docs.rs/clmm-lp-cli"
+description = "Command line tool to analyze, backtest and optimize liquidity positions on Orca Whirlpools"
+readme = "README.md"
+keywords = ["solana", "orca", "clmm", "defi", "backtesting"]
+categories = ["command-line-utilities", "finance"]
 
 [dependencies]
 clmm-lp-domain = { workspace = true }

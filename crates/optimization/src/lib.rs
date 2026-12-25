@@ -15,3 +15,8 @@ pub mod parameter_optimizer;
 pub mod range_optimizer;
 /// Rebalancing strategies to choose from.
 pub mod strategy_choice;
+
+/// Compiles the examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeExamples;

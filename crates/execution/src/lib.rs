@@ -33,3 +33,8 @@ pub mod sync;
 pub mod transaction;
 /// Wallet management.
 pub mod wallet;
+
+/// Compiles the examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeExamples;

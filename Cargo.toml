@@ -11,14 +11,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 authors = ["Joaquín Béjar García <jb@taunais.com>"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/joaquinbejar/CLMM-Liquidity-Provider"
-homepage = "https://github.com/joaquinbejar/CLMM-Liquidity-Provider"
-documentation = "https://docs.rs/clmm-liquidity-provider"
-description = "Liquidity Provider Strategy Optimizer for Solana CLMMs"
 
 [workspace.dependencies]
 # Internal crates

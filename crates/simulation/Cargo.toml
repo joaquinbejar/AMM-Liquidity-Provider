@@ -1,13 +1,15 @@
 [package]
 name = "clmm-lp-simulation"
-version = "0.3.0"
+version = "0.3.1"
 authors = { workspace = true }
 edition = "2024"
 license = { workspace = true }
 repository = { workspace = true }
-homepage = { workspace = true }
-documentation = { workspace = true }
-description = { workspace = true }
+documentation = "https://docs.rs/clmm-lp-simulation"
+description = "Backtesting and Monte Carlo simulation of concentrated liquidity positions"
+readme = "README.md"
+keywords = ["backtesting", "simulation", "clmm", "defi", "liquidity"]
+categories = ["finance", "simulation"]
 
 [dependencies]
 clmm-lp-domain = { workspace = true }

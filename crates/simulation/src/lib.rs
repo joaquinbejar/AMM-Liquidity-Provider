@@ -19,3 +19,8 @@ pub mod state;
 pub mod strategies;
 /// Volume modeling.
 pub mod volume;
+
+/// Compiles the examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeExamples;

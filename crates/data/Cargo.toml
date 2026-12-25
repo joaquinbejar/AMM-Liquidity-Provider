@@ -1,13 +1,15 @@
 [package]
 name = "clmm-lp-data"
-version = "0.3.0"
+version = "0.3.1"
 authors = { workspace = true }
 edition = "2024"
 license = { workspace = true }
 repository = { workspace = true }
-homepage = { workspace = true }
-documentation = { workspace = true }
-description = { workspace = true }
+documentation = "https://docs.rs/clmm-lp-data"
+description = "Market data and PostgreSQL storage for concentrated liquidity positions on Solana"
+readme = "README.md"
+keywords = ["solana", "market-data", "clmm", "defi", "postgres"]
+categories = ["finance", "database"]
 
 [dependencies]
 clmm-lp-domain = { workspace = true }
