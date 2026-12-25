@@ -1,9 +1,10 @@
 //! Operations and their state.
 
-use super::as_string;
+use super::{as_string, optional_key};
 use crate::transaction::PendingTransaction;
 use chrono::{DateTime, SubsecRound, Utc};
 use clmm_lp_protocols::prelude::TransactionEffects;
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::Signature;
@@ -175,6 +176,9 @@ pub struct Operation {
     /// Mint of token B.
     #[serde(with = "as_string")]
     pub mint_b: Pubkey,
+    /// Whether it must end with the position closed, whatever it was doing.
+    #[serde(default)]
+    pub closing: bool,
     /// Status.
     pub status: OperationStatus,
     /// Next transaction.
@@ -190,6 +194,9 @@ pub struct Operation {
     pub amount_b: i64,
     /// Fees paid, in lamports.
     pub fee_lamports: u64,
+    /// Fees paid and value lost in the swaps, in USD at that moment.
+    #[serde(default)]
+    pub cost_usd: Decimal,
     /// Signatures of the confirmed transactions.
     pub signatures: Vec<String>,
     /// Failed attempts of this step.
@@ -227,12 +234,14 @@ impl Operation {
             pool,
             mint_a,
             mint_b,
+            closing: false,
             status: OperationStatus::Running,
             pending: None,
             new_position: None,
             amount_a: 0,
             amount_b: 0,
             fee_lamports: 0,
+            cost_usd: Decimal::ZERO,
             signatures: Vec::new(),
             attempts: 0,
             retry_at: None,
@@ -271,8 +280,62 @@ impl Operation {
         self.next_step();
     }
 
+    /// Changes an operation that must end with the position closed, if it has no
+    /// transaction on its way.
+    pub(super) fn redirect(&mut self) {
+        if !self.closing || self.pending.is_some() || self.step == Step::Finished {
+            return;
+        }
+        match (&self.request, self.step) {
+            // It is already closed: the tokens stay in the wallet
+            (OperationRequest::Rebalance { position, .. }, Step::Swap | Step::Open) => {
+                self.close(*position);
+                self.step = Step::Finished;
+                self.status = OperationStatus::Done;
+                self.error = None;
+            }
+            (request, _) => match request.position() {
+                Some(position) => self.close(position),
+                None => {
+                    self.status = OperationStatus::Failed;
+                    self.new_position = None;
+                    self.error = Some("cancelled before opening the position".to_string());
+                }
+            },
+        }
+    }
+
+    fn close(&mut self, position: Pubkey) {
+        self.request = OperationRequest::Close { position };
+        self.new_position = None;
+        self.step = Step::Close;
+    }
+
+    /// Whether a failed operation can continue: it closed a position, and its tokens
+    /// are waiting in the wallet.
+    #[must_use]
+    pub fn can_retry(&self) -> bool {
+        self.status == OperationStatus::Failed
+            && matches!(self.request, OperationRequest::Rebalance { .. })
+            && matches!(self.step, Step::Swap | Step::Open)
+            && self.held() != (0, 0)
+    }
+
     /// Goes to the next step.
     pub(super) fn next_step(&mut self) {
+        self.pending = None;
+        self.attempts = 0;
+        self.retry_at = None;
+        self.error = None;
+        if self.closing && self.step != Step::Close {
+            let opened = self.new_position.filter(|_| self.step == Step::Open);
+            if let Some(position) = opened.or(self.request.position())
+                && self.step != Step::Swap
+            {
+                self.close(position);
+                return;
+            }
+        }
         let rebalance = matches!(self.request, OperationRequest::Rebalance { .. });
         self.step = match self.step {
             Step::Close if rebalance => Step::Swap,
@@ -282,30 +345,6 @@ impl Operation {
         if self.step == Step::Finished {
             self.status = OperationStatus::Done;
         }
-        self.pending = None;
-        self.attempts = 0;
-        self.retry_at = None;
-        self.error = None;
-    }
-}
-
-mod optional_key {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
-    use solana_sdk::pubkey::Pubkey;
-
-    pub fn serialize<S: Serializer>(
-        key: &Option<Pubkey>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        key.map(|key| key.to_string()).serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Pubkey>, D::Error> {
-        Option::<String>::deserialize(deserializer)?
-            .map(|key| key.parse().map_err(D::Error::custom))
-            .transpose()
     }
 }
 
@@ -351,6 +390,84 @@ mod tests {
         assert_eq!(operation.status, OperationStatus::Done);
         assert_eq!(operation.held(), (0, 2));
         assert_eq!(operation.fee_lamports, 30);
+    }
+
+    /// Confirms the transaction of the current step.
+    fn confirm(operation: &mut Operation, received: (i128, i128)) {
+        let effects = TransactionEffects::default();
+        operation.advance(&Signature::default(), &effects, received);
+    }
+
+    fn pending() -> Option<PendingTransaction> {
+        Some(PendingTransaction {
+            signature: Signature::from([7; 64]),
+            last_valid_block_height: 9,
+        })
+    }
+
+    #[test]
+    fn a_rebalance_that_must_close_opens_nothing_else() {
+        // Before closing: it only closes
+        let mut early = rebalance();
+        early.closing = true;
+        early.redirect();
+        assert_eq!(early.request.kind(), "close");
+        confirm(&mut early, (5, 5));
+        assert_eq!(early.status, OperationStatus::Done);
+
+        // With the position closed: the tokens stay in the wallet
+        let mut closed = rebalance();
+        confirm(&mut closed, (5, 5));
+        closed.closing = true;
+        closed.redirect();
+        assert_eq!(closed.status, OperationStatus::Done);
+        assert_eq!(closed.held(), (5, 5));
+
+        // The new one was already on its way: it is closed too
+        let mut late = rebalance();
+        confirm(&mut late, (5, 5));
+        confirm(&mut late, (0, 0));
+        let new = Pubkey::new_unique();
+        (late.new_position, late.pending) = (Some(new), pending());
+        late.closing = true;
+        late.redirect();
+        assert_eq!(late.step, Step::Open, "the transaction can be included");
+        confirm(&mut late, (-5, -5));
+        assert_eq!(late.request, OperationRequest::Close { position: new });
+        assert_eq!(
+            (late.status, late.step),
+            (OperationStatus::Running, Step::Close)
+        );
+        confirm(&mut late, (5, 5));
+        assert_eq!(late.status, OperationStatus::Done);
+    }
+
+    #[test]
+    fn an_opening_that_must_close_is_cancelled() {
+        let request = OperationRequest::Open {
+            pool: Pubkey::new_unique(),
+            tick_lower: -8,
+            tick_upper: 8,
+            max_a: 1,
+            max_b: 1,
+        };
+        let mints = Default::default();
+        let mut open = Operation::new(request, Pubkey::new_unique(), mints, 50, String::new());
+        open.closing = true;
+        open.redirect();
+        assert_eq!(open.status, OperationStatus::Failed);
+    }
+
+    #[test]
+    fn only_a_rebalance_with_tokens_in_the_wallet_can_be_retried() {
+        let mut operation = rebalance();
+        operation.status = OperationStatus::Failed;
+        assert!(!operation.can_retry(), "the position is still open");
+        operation.status = OperationStatus::Running;
+        confirm(&mut operation, (5, 5));
+        assert!(!operation.can_retry(), "it did not fail");
+        operation.status = OperationStatus::Failed;
+        assert!(operation.can_retry());
     }
 
     #[test]

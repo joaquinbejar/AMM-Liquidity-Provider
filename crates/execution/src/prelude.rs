@@ -25,14 +25,15 @@ pub use crate::error::ExecutionError;
 
 // Monitor
 pub use crate::monitor::{
-    BaselineStore, MonitorConfig, MonitorEvent, MonitoredPosition, PnLBaseline, PnLTracker,
-    PortfolioMetrics, PositionMonitor, PositionPnL, PriceSource,
+    BaselineStore, MemoryBaselineStore, MonitorConfig, MonitorEvent, MonitoredPosition,
+    PnLBaseline, PnLTracker, PoolPnL, PoolPositions, PortfolioMetrics, PositionMonitor,
+    PositionPnL, PriceSource, RealizedPnL,
 };
 
 // Operations
 pub use crate::operations::{
     ExecutionGuard, MemoryOperationStore, Operation, OperationLimits, OperationRequest,
-    OperationStatus, OperationStore, Operator, Step,
+    OperationStatus, OperationStore, Operator, PoolTotals, Step,
 };
 
 // Scheduler
@@ -40,8 +41,9 @@ pub use crate::scheduler::{Schedule, ScheduleBuilder, ScheduledTask, Scheduler, 
 
 // Strategy
 pub use crate::strategy::{
-    Decision, DecisionConfig, DecisionContext, DecisionEngine, ExecutorConfig, FeeGrowth,
-    PaybackCheck, RebalanceRule, StrategyExecutor,
+    Decision, DecisionConfig, DecisionContext, DecisionEngine, DecisionRecord, ExecutorConfig,
+    FeeGrowth, MemoryJournal, Outcome, PaybackCheck, RebalanceRule, StrategyExecutor,
+    StrategyJournal,
 };
 
 // Sync

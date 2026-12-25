@@ -288,8 +288,8 @@ pub async fn close_position(
 
 /// Stop every strategy, and close every position of the wallet.
 ///
-/// It uses the maximum slippage. A position with another operation running is
-/// reported as failed: repeat the request when it ends.
+/// It uses the maximum slippage. An operation that is running ends with its position
+/// closed, instead of what it was doing.
 #[utoipa::path(
     post,
     path = "/positions/close-all",
@@ -307,6 +307,24 @@ pub async fn close_all_positions(
     tokio::spawn(close_all(state))
         .await
         .map_err(|_| ApiError::internal("The request was interrupted"))?
+}
+
+/// Makes the running operations end with their position closed. Only the one of a
+/// position, or all of them.
+async fn close_running(state: &AppState, position: Option<Pubkey>) -> ApiResult<Vec<Operation>> {
+    let slippage = state.operator.limits().max_slippage_bps;
+    let running = state.operator.store().running().await;
+    let mut closing = Vec::new();
+    for operation in running.map_err(ApiError::from_store)? {
+        if position.is_none() || operation.request.position() == position {
+            let operation = state.operator.close_instead(operation.id, slippage).await;
+            closing.push(operation.map_err(ApiError::from_store)?);
+        }
+    }
+    if !closing.is_empty() {
+        state.supervisor.wake();
+    }
+    Ok(closing)
 }
 
 async fn close_all(state: AppState) -> ApiResult<(StatusCode, Json<CloseAllResponse>)> {
@@ -327,7 +345,14 @@ async fn close_all(state: AppState) -> ApiResult<(StatusCode, Json<CloseAllRespo
     positions.retain(|p| state.dry_run || p.on_chain.owner == wallet);
 
     let (mut operations, mut failed) = (Vec::new(), Vec::new());
-    let total = positions.len();
+    if !state.dry_run {
+        // Also the ones that open a position that nobody has seen yet
+        for operation in close_running(&state, None).await? {
+            positions.retain(|p| Some(p.address) != operation.request.position());
+            operations.push(OperationResponse::from(&operation));
+        }
+    }
+    let total = operations.len() + positions.len();
     // One by one: this is the worst moment to reach the rate limit of the RPC
     for position in positions {
         let request = OperationRequest::Close {
@@ -336,10 +361,21 @@ async fn close_all(state: AppState) -> ApiResult<(StatusCode, Json<CloseAllRespo
         let owner = position.on_chain.owner;
         match execute(&state, owner, None, &request, slippage, "close all").await {
             Ok(operation) => operations.extend(operation.as_ref().map(OperationResponse::from)),
-            Err(e) => failed.push(CloseFailure {
-                position_address: position.address.to_string(),
-                error: e.to_string(),
-            }),
+            Err(e) => {
+                // A strategy can have started something in the meantime
+                let running = if state.dry_run {
+                    Vec::new()
+                } else {
+                    close_running(&state, Some(position.address)).await?
+                };
+                if running.is_empty() {
+                    failed.push(CloseFailure {
+                        position_address: position.address.to_string(),
+                        error: e.to_string(),
+                    });
+                }
+                operations.extend(running.iter().map(OperationResponse::from));
+            }
         }
     }
 

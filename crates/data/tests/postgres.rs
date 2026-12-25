@@ -1,8 +1,9 @@
 //! Tests against a real PostgreSQL. They need `TEST_DATABASE_URL`, with
 //! permission to create databases, and do nothing without it.
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use clmm_lp_data::prelude::*;
+use rust_decimal::Decimal;
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
@@ -35,6 +36,7 @@ fn strategy(pool: &str) -> StrategyRecord {
         pool_address: pool.to_string(),
         config: serde_json::json!({"dry_run": true}),
         is_active: false,
+        pnl_start: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }
@@ -57,7 +59,7 @@ async fn migrations_run_once_and_on_old_databases() {
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(applied, 4);
+    assert_eq!(applied, 5);
 }
 
 #[tokio::test]
@@ -131,7 +133,7 @@ fn operation(position: Option<&str>) -> OperationRecord {
         new_position_address: None,
         fee_lamports: 0,
         version: 0,
-        state: serde_json::json!({"step": "close"}),
+        state: serde_json::json!({"step": "close", "cost_usd": "0.25"}),
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }
@@ -156,7 +158,7 @@ async fn operations_have_one_writer() {
     record.status = "done".to_string();
     record.new_position_address = Some("new".to_string());
     record.fee_lamports = 15_000;
-    record.state = serde_json::json!({"step": "finished"});
+    record.state = serde_json::json!({"step": "finished", "cost_usd": "1.5"});
     assert!(repository.update(&record).await.unwrap());
     assert!(!repository.update(&record).await.unwrap());
 
@@ -166,8 +168,18 @@ async fn operations_have_one_writer() {
     );
     assert!(repository.rebalanced_at("new").await.unwrap().is_some());
     assert!(repository.rebalanced_at("old").await.unwrap().is_none());
-    assert_eq!(repository.totals("pool").await.unwrap(), (1, 15_000));
-    assert_eq!(repository.totals("other").await.unwrap(), (0, 0));
+    // Operations of older versions have no cost
+    let mut old = operation(None);
+    old.state = serde_json::json!({});
+    assert!(repository.insert(&old).await.unwrap());
+    assert_eq!(
+        repository.totals("pool").await.unwrap(),
+        (1, 15_000, Decimal::TWO)
+    );
+    assert_eq!(
+        repository.totals("other").await.unwrap(),
+        (0, 0, Decimal::ZERO)
+    );
     assert_eq!(repository.find_recent(2).await.unwrap().len(), 2);
     assert!(repository.insert(&operation(Some("old"))).await.unwrap());
 }
@@ -191,4 +203,116 @@ async fn baselines_are_replaced() {
 
     repository.delete("position").await.unwrap();
     assert!(repository.find_all().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn results_are_added_once() {
+    let Some(db) = database().await else { return };
+    db.migrate().await.unwrap();
+    let repository = db.baselines();
+    let now = Utc::now();
+    let add = async |position: &str, pool: &str, hours, value: i32| {
+        let period = (now, now + TimeDelta::hours(hours));
+        let result = serde_json::json!(value);
+        repository
+            .insert_result(position, pool, period, &result)
+            .await
+            .unwrap();
+    };
+
+    add("a", "pool", 1, 1).await;
+    add("a", "pool", 9, 2).await;
+    add("b", "pool", 2, 3).await;
+    add("c", "other", 3, 4).await;
+
+    assert_eq!(repository.find_results("pool").await.unwrap(), [3, 1]);
+}
+
+#[tokio::test]
+async fn the_starting_pnl_lasts_until_the_next_start() {
+    let Some(db) = database().await else { return };
+    db.migrate().await.unwrap();
+    let repository = db.strategies();
+    let mut record = strategy("pool-1");
+    repository.insert(&record).await.unwrap();
+    repository.set_active(record.id, true).await.unwrap();
+    let current = async || repository.find(record.id).await.unwrap().unwrap();
+    let start = async |pnl: i64| {
+        let version = current().await.updated_at;
+        let saved = repository.start_pnl(record.id, version, pnl.into()).await;
+        saved.unwrap().unwrap()
+    };
+
+    assert_eq!(start(-5).await, Decimal::from(-5));
+    assert_eq!(start(7).await, Decimal::from(-5));
+    // An executor of an older version does not write
+    let old = repository.start_pnl(record.id, record.updated_at, Decimal::ONE);
+    assert_eq!(old.await.unwrap(), None);
+
+    // Other limits do not change it, but other positions do
+    record.config = serde_json::json!({"dry_run": true, "max": 1});
+    repository.update(&record).await.unwrap();
+    assert_eq!(current().await.pnl_start, Some(Decimal::from(-5)));
+    record.config = serde_json::json!({"dry_run": false});
+    repository.update(&record).await.unwrap();
+    assert_eq!(current().await.pnl_start, None);
+
+    assert_eq!(start(7).await, Decimal::from(7));
+    repository.set_active(record.id, false).await.unwrap();
+    assert_eq!(current().await.pnl_start, Some(Decimal::from(7)));
+    repository.set_active(record.id, true).await.unwrap();
+    assert_eq!(current().await.pnl_start, None);
+}
+
+#[tokio::test]
+async fn decisions_are_replaced_and_deleted_with_their_strategy() {
+    let Some(db) = database().await else { return };
+    db.migrate().await.unwrap();
+    let record = strategy("pool-1");
+    db.strategies().insert(&record).await.unwrap();
+    let repository = db.decisions();
+    let (first, second, now) = (Uuid::new_v4(), Uuid::new_v4(), Utc::now());
+
+    for (id, days, value) in [
+        (first, 100, 0),
+        (first, 2, 1),
+        (second, 1, 2),
+        (first, 0, 3),
+    ] {
+        let time = now - TimeDelta::days(days);
+        let value = serde_json::json!(value);
+        repository.save(id, record.id, time, &value).await.unwrap();
+    }
+    assert_eq!(repository.find_recent(record.id, 9).await.unwrap(), [3, 2]);
+    assert_eq!(repository.find_recent(record.id, 1).await.unwrap(), [3]);
+
+    db.strategies().delete(record.id).await.unwrap();
+    assert!(
+        repository
+            .find_recent(record.id, 9)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn liquidity_is_kept_once_per_hour() {
+    let Some(db) = database().await else { return };
+    db.migrate().await.unwrap();
+    let repository = db.liquidity();
+    let hour = "2026-01-02T03:00:00Z"
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+
+    for (minutes, liquidity) in [(5, u128::MAX), (50, 2), (65, 3), (500, 4)] {
+        let time = hour + TimeDelta::minutes(minutes);
+        repository.insert("pool", time, liquidity).await.unwrap();
+    }
+
+    let end = hour + TimeDelta::hours(2);
+    assert_eq!(
+        repository.find("pool", hour, end).await.unwrap(),
+        [(hour, u128::MAX), (hour + TimeDelta::hours(1), 3)]
+    );
 }

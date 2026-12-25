@@ -31,7 +31,7 @@ export function Row({ label, children }: { label: string; children: React.ReactN
   return (
     <div className="flex justify-between gap-4">
       <span className="text-muted-foreground">{label}</span>
-      <span className="text-right break-all">{children}</span>
+      <span className="text-right break-words">{children}</span>
     </div>
   )
 }

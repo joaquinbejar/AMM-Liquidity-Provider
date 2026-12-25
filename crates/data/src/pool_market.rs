@@ -2,12 +2,16 @@
 //! price and volume from GeckoTerminal.
 
 use crate::providers::{GeckoTerminalProvider, PoolCandle};
+use crate::repositories::Database;
 use anyhow::{Context, Result, bail};
 use clmm_lp_domain::prelude::{FeeRate, Price, PriceRange};
 use clmm_lp_protocols::prelude::{WhirlpoolReader, tick_to_price};
-use clmm_lp_simulation::prelude::{ConstantLiquidity, HistoricalVolume, SimulationConfig};
+use clmm_lp_simulation::prelude::{
+    ConstantLiquidity, HistoricalLiquidity, HistoricalVolume, SimulationConfig,
+};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, MathematicalOps};
+use std::collections::BTreeMap;
 
 /// Seconds of each step.
 pub const HOUR: u64 = 3600;
@@ -19,6 +23,8 @@ const HOURS_PER_YEAR: f64 = 365.0 * 24.0;
 pub struct PoolMarket {
     /// Pool address.
     pub pool: String,
+    /// Mint of token B.
+    pub mint_b: String,
     /// Symbol of token A.
     pub symbol_a: String,
     /// Symbol of token B.
@@ -31,6 +37,9 @@ pub struct PoolMarket {
     pub protocol_fee: Decimal,
     /// Current active liquidity.
     pub liquidity: ConstantLiquidity,
+    /// Active liquidity that was recorded, by the Unix timestamp of its hour. See
+    /// [`Self::load_liquidity`].
+    pub liquidity_records: BTreeMap<u64, Decimal>,
     /// Decimals of the tokens A and B.
     pub decimals: (u8, u8),
     /// Hourly prices and volumes, oldest first. At least two.
@@ -65,6 +74,7 @@ impl PoolMarket {
 
         Ok(Self {
             pool: pool.to_string(),
+            mint_b: state.token_mint_b.to_string(),
             symbol_a: history.symbol_a,
             symbol_b: history.symbol_b,
             price: state.price_with_decimals(decimals_a, decimals_b),
@@ -72,9 +82,57 @@ impl PoolMarket {
             protocol_fee: Decimal::from(state.protocol_fee_rate_bps) / Decimal::from(10_000),
             liquidity: ConstantLiquidity::from_raw(state.liquidity, decimals_a, decimals_b)
                 .context("Invalid pool liquidity")?,
+            liquidity_records: BTreeMap::new(),
             decimals: (decimals_a, decimals_b),
             candles: history.candles,
         })
+    }
+
+    /// Reads the liquidity that the server recorded in the hours of the history.
+    ///
+    /// # Errors
+    /// Returns an error if the database fails.
+    pub async fn load_liquidity(&mut self, database: &Database) -> Result<()> {
+        let (Some(first), Some(last)) = (self.candles.first(), self.candles.last()) else {
+            return Ok(());
+        };
+        let time = |timestamp: u64| {
+            let seconds = i64::try_from(timestamp).ok();
+            seconds
+                .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+                .context("Invalid timestamp")
+        };
+        let records = database
+            .liquidity()
+            .find(&self.pool, time(first.timestamp)?, time(last.timestamp)?)
+            .await
+            .context("Cannot read the recorded liquidity")?;
+        for (hour, raw) in records {
+            let liquidity = ConstantLiquidity::from_raw(raw, self.decimals.0, self.decimals.1)
+                .context("Invalid recorded liquidity")?;
+            self.liquidity_records
+                .insert(u64::try_from(hour.timestamp())?, liquidity.0);
+        }
+        Ok(())
+    }
+
+    /// Returns the liquidity of each hour: the closest one in time that was recorded, or
+    /// the current one.
+    #[must_use]
+    pub fn hourly_liquidity(&self) -> HistoricalLiquidity {
+        let now = self.candles.last().map_or(0, |c| c.timestamp + HOUR);
+        let mut known = self.liquidity_records.clone();
+        known.insert(now, self.liquidity.0);
+        let closest = |time: u64| {
+            let before = known.range(..=time).next_back();
+            let after = known.range(time..).next();
+            [before, after]
+                .into_iter()
+                .flatten()
+                .min_by_key(|(hour, _)| hour.abs_diff(time))
+                .map_or(self.liquidity.0, |(_, liquidity)| *liquidity)
+        };
+        HistoricalLiquidity(self.candles.iter().map(|c| closest(c.timestamp)).collect())
     }
 
     /// Returns the hourly prices.
@@ -124,12 +182,25 @@ impl PoolMarket {
 
     /// Explains what the simulations take for granted.
     pub fn assumptions(&self, costs: Costs) -> Vec<String> {
+        let recorded = self
+            .candles
+            .iter()
+            .filter(|c| self.liquidity_records.contains_key(&c.timestamp))
+            .count();
         vec![
-            format!(
-                "The active liquidity of the pool is always the current one ({:.0}). \
-                 There is no public history of it.",
-                self.liquidity.0
-            ),
+            if recorded == 0 {
+                format!(
+                    "The active liquidity of the pool is always the current one ({:.0}). \
+                     There is no public history of it.",
+                    self.liquidity.0
+                )
+            } else {
+                format!(
+                    "The active liquidity of the pool was recorded in {recorded} of the {} \
+                     hours. The others use the closest one in time.",
+                    self.candles.len()
+                )
+            },
             format!(
                 "The fee is always {}%, and the protocol keeps {}% of it.",
                 (self.fee_rate.as_decimal() * Decimal::ONE_HUNDRED).normalize(),
@@ -144,6 +215,9 @@ impl PoolMarket {
                 (costs.slippage * Decimal::ONE_HUNDRED).normalize()
             ),
             "Fees are not reinvested, and pool rewards are not included.".to_string(),
+            "Every rebalance is done. A strategy of the server skips the ones that do not pay \
+             off in 48 hours."
+                .to_string(),
         ]
     }
 }
@@ -174,25 +248,56 @@ pub fn annual_volatility(prices: &[f64], periods_per_year: f64) -> f64 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn ticks_are_converted_with_the_token_decimals() {
-        let market = PoolMarket {
+    fn market() -> PoolMarket {
+        PoolMarket {
             pool: String::new(),
+            mint_b: String::new(),
             symbol_a: "SOL".to_string(),
             symbol_b: "USDC".to_string(),
             price: Decimal::from(60),
             fee_rate: FeeRate::from_decimal(Decimal::new(4, 4)).unwrap(),
             protocol_fee: Decimal::ZERO,
             liquidity: ConstantLiquidity(Decimal::ONE),
+            liquidity_records: BTreeMap::new(),
             decimals: (9, 6),
             candles: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn ticks_are_converted_with_the_token_decimals() {
+        let market = market();
 
         // Real tick and price of the SOL/USDC pool
         let range = market.tick_range(-28155, 0).unwrap();
 
         assert_eq!(range.lower_price.value.round_dp(1), Decimal::new(599, 1));
         assert_eq!(range.upper_price.value, Decimal::from(1000));
+    }
+
+    #[test]
+    fn hours_without_a_record_use_the_closest_one() {
+        let mut market = market();
+        market.candles = (0..6)
+            .map(|hour| PoolCandle {
+                timestamp: hour * HOUR,
+                close: Decimal::ONE,
+                volume_b: Decimal::ONE,
+            })
+            .collect();
+        let costs = Costs {
+            transaction: Decimal::ZERO,
+            slippage: Decimal::ZERO,
+        };
+        let hourly = |market: &PoolMarket| market.hourly_liquidity().0;
+        assert_eq!(hourly(&market), [Decimal::ONE; 6]);
+        assert!(market.assumptions(costs)[0].contains("always the current one"));
+
+        market.liquidity_records = [(HOUR, 10.into()), (2 * HOUR, 20.into())].into();
+        // The current one is of hour 6
+        let expected = [10, 10, 20, 20, 20, 1].map(Decimal::from);
+        assert_eq!(hourly(&market), expected);
+        assert!(market.assumptions(costs)[0].contains("2 of the 6 hours"));
     }
 
     #[test]

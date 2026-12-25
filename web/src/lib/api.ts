@@ -5,6 +5,7 @@ import type { components } from './schema'
 
 // Generated from the OpenAPI specification: `npm run api-types` updates them
 type Schemas = components['schemas']
+export type Decision = Schemas['DecisionResponse']
 export type HealthResponse = Schemas['HealthResponse']
 export type Message = Schemas['MessageResponse']
 export type ActionResult = Schemas['ActionResponse']
@@ -76,12 +77,18 @@ export const closeAllPositions = () =>
 
 // Operations
 export const getOperations = () => fetchJson<Schemas['ListOperationsResponse']>('/operations')
+export const retryOperation = (id: string) =>
+  fetchJson<ActionResult>(`/operations/${path(id)}/retry`, 'POST')
 
 // Strategies
 export const getStrategies = () => fetchJson<Schemas['ListStrategiesResponse']>('/strategies')
 export const getStrategy = (id: string) => fetchJson<Strategy>(`/strategies/${path(id)}`)
 export const getStrategyPerformance = (id: string) =>
   fetchJson<Schemas['StrategyPerformanceResponse']>(`/strategies/${path(id)}/performance`)
+export const getStrategyResults = (id: string) =>
+  fetchJson<Schemas['StrategyResultsResponse']>(`/strategies/${path(id)}/results`)
+export const getStrategyDecisions = (id: string) =>
+  fetchJson<Schemas['ListDecisionsResponse']>(`/strategies/${path(id)}/decisions`)
 export const createStrategy = (data: StrategyRequest) =>
   fetchJson<Strategy>('/strategies', 'POST', data)
 export const deleteStrategy = (id: string) =>

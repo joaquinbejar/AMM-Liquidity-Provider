@@ -50,3 +50,43 @@ jobs:
         run: |
           npm run --prefix web api-types
           git diff --exit-code web/src/lib/schema.ts
+
+  validator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SOLANA_VERSION: v4.3.2
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install the Solana CLI
+        run: |
+          curl -sSfL "https://release.anza.xyz/$SOLANA_VERSION/install" | sh
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+
+      - name: Build the tests
+        run: cargo test --locked -p clmm-lp-execution --test validator --no-run
+
+      # Copies a pool from the public RPC of mainnet, that sometimes rejects requests
+      - name: Start the validator
+        run: |
+          for attempt in 1 2 3 4 5; do
+            LEDGER="$RUNNER_TEMP/ledger" nohup python3 tests/validator/start.py > "$RUNNER_TEMP/validator.log" 2>&1 &
+            for second in $(seq 60); do
+              if [ "$(curl -s http://127.0.0.1:8899/health)" = ok ]; then exit 0; fi
+              if ! kill -0 $! 2> /dev/null; then break; fi
+              sleep 1
+            done
+            kill $! 2> /dev/null || true
+            sleep $((attempt * 10))
+          done
+          cat "$RUNNER_TEMP/validator.log"
+          exit 1
+
+      - name: Run the tests that sign transactions
+        run: cargo test --locked -p clmm-lp-execution --test validator -- --ignored --test-threads 1

@@ -5,10 +5,12 @@
 
 mod decision;
 mod executor;
+mod journal;
 mod payback;
 mod types;
 
 pub use decision::*;
 pub use executor::*;
-pub use payback::{FeeGrowth, PaybackCheck, RebalancePrices};
+pub use journal::{DecisionRecord, MemoryJournal, Outcome, StrategyJournal};
+pub use payback::{FeeGrowth, PaybackCheck, RebalancePrices, rewards_per_hour};
 pub use types::Decision;

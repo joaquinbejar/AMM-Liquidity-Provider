@@ -5,6 +5,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { ConfirmButton } from '@/components/ui/confirm-button'
 import { QueryMessage, Row } from '@/components/QueryMessage'
+import { StrategyDecisions, StrategyResults } from '@/components/StrategyHistory'
 import { useAction } from '@/hooks/use-action'
 import {
   deleteStrategy,
@@ -30,7 +31,7 @@ export default function StrategyDetail() {
     refetchInterval: 30000,
   })
 
-  const refresh = ['strategies', 'strategy']
+  const refresh = ['strategies', 'strategy', 'strategy-performance']
   const start = useAction(startStrategy, { refresh })
   const stop = useAction(stopStrategy, { refresh })
   const remove = useAction(deleteStrategy, {
@@ -111,8 +112,14 @@ export default function StrategyDetail() {
             {strategy.strategy_type === 'il_limit' && (
               <Row label="Impermanent Loss">{threshold}%</Row>
             )}
-            <Row label="Closes With a Loss Of">
-              {parameters.max_il_pct ? `${parameters.max_il_pct}%` : 'Never'}
+            <Row label="Closes a Position With an Impermanent Loss Of">
+              {parameters.max_il_pct ? `${parameters.max_il_pct}%` : 'No limit'}
+            </Row>
+            <Row label="Closes Everything With a Loss Of">
+              {parameters.max_loss_usd ? formatUSD(parameters.max_loss_usd) : 'No limit'}
+            </Row>
+            <Row label="Collects Fees Over">
+              {formatUSD(parameters.min_fees_to_collect_usd ?? 10)}
             </Row>
             <Row label="Decisions">
               {!strategy.auto_execute
@@ -138,14 +145,28 @@ export default function StrategyDetail() {
                     ` (${performance.unvalued_positions} without price)`}
                 </Row>
                 <Row label="Value">{formatUSD(performance.total_value_usd)}</Row>
-                <Row label="Net PnL">
-                  {formatUSD(performance.total_pnl_usd)} ({formatPercent(performance.total_pnl_pct)})
+                <Row label="PnL of Open Positions">
+                  {formatUSD(performance.open_pnl_usd)} ({formatPercent(performance.open_pnl_pct)})
                 </Row>
+                <Row label="Realized PnL">{formatUSD(performance.realized_pnl_usd)}</Row>
+                <Row label="Transactions and Swaps">
+                  {formatUSD(-parseFloat(performance.total_costs_usd))}
+                </Row>
+                <Row label="Total PnL">
+                  <span className="font-bold">{formatUSD(performance.total_pnl_usd)}</span>
+                </Row>
+                {performance.pnl_since_start_usd && (
+                  <Row label="Since It Was Started">
+                    {formatUSD(performance.pnl_since_start_usd)}
+                  </Row>
+                )}
                 <Row label="Fees">{formatUSD(performance.total_fees_usd)}</Row>
+                <Row label="Rewards">{formatUSD(performance.total_rewards_usd)}</Row>
                 <Row label="Impermanent Loss">{formatPercent(performance.total_il_pct)}</Row>
                 <Row label="Rebalances">{performance.rebalance_count}</Row>
                 <p className="text-xs text-muted-foreground">
-                  All your positions in this pool, since tracking started.
+                  Your positions in this pool since tracking started, open or not. The PnL already
+                  includes the fees and rewards.
                 </p>
               </>
             ) : (
@@ -154,6 +175,9 @@ export default function StrategyDetail() {
           </CardContent>
         </Card>
       </div>
+
+      <StrategyDecisions id={id} />
+      <StrategyResults id={id} />
     </div>
   )
 }

@@ -3,18 +3,20 @@
 //! Reads position state from on-chain accounts.
 
 use super::account::{decode_position, decode_tick_array, decode_whirlpool};
-use super::pool_reader::WhirlpoolState;
+use super::pool_reader::{WhirlpoolState, rewards};
 use crate::rpc::RpcProvider;
 use anyhow::{Context, Result, anyhow, ensure};
 use orca_whirlpools_client::{Position, TickArray, get_position_address, get_tick_array_address};
 use orca_whirlpools_core::{
-    TickArrayFacade, TickFacade, collect_fees_quote, get_tick_array_start_tick_index,
-    get_tick_index_in_array, is_tick_index_in_bounds, try_get_token_estimates_from_liquidity,
+    TickArrayFacade, TickFacade, collect_fees_quote, collect_rewards_quote,
+    get_tick_array_start_tick_index, get_tick_index_in_array, is_tick_index_in_bounds,
+    try_get_token_estimates_from_liquidity,
 };
 use solana_sdk::account::Account;
 use solana_sdk::pubkey::Pubkey;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, info};
 
 /// Position state from on-chain data.
@@ -129,11 +131,24 @@ pub struct PositionSnapshot {
     pub decimals_a: u8,
     /// Decimals of token B.
     pub decimals_b: u8,
+    /// Uncollected rewards, one for each reward of the pool.
+    pub rewards: Vec<PositionReward>,
+}
+
+/// Uncollected reward of a position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PositionReward {
+    /// Mint of the token.
+    pub mint: Pubkey,
+    /// Decimals of the token.
+    pub decimals: u8,
+    /// Uncollected amount.
+    pub amount: u64,
 }
 
 impl PositionSnapshot {
-    /// Builds a snapshot from accounts read at the same slot.
-    fn from_accounts(address: Pubkey, accounts: &[Account]) -> Result<Self> {
+    /// Builds a snapshot from accounts read at the same slot, at a Unix time.
+    fn from_accounts(address: Pubkey, accounts: &[Account], now: u64) -> Result<Self> {
         let [
             position,
             pool,
@@ -141,6 +156,7 @@ impl PositionSnapshot {
             tick_array_upper,
             mint_a,
             mint_b,
+            reward_mints @ ..,
         ] = accounts
         else {
             return Err(anyhow!("Unexpected number of accounts"));
@@ -156,6 +172,30 @@ impl PositionSnapshot {
         let on_chain = OnChainPosition::from_position(&position, address);
         let state = WhirlpoolState::from_whirlpool(&whirlpool, &on_chain.pool.to_string());
         let (amount_a, amount_b) = on_chain.token_amounts(state.sqrt_price)?;
+
+        // The clock of this machine can be behind the one of the chain
+        let now = now.max(whirlpool.reward_last_updated_timestamp);
+        let owed = collect_rewards_quote(
+            whirlpool.clone().into(),
+            position.clone().into(),
+            tick_lower,
+            tick_upper,
+            now,
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| anyhow!("Failed to calculate pending rewards: {e}"))?;
+        let rewards = rewards(&whirlpool)
+            .zip(reward_mints)
+            .map(|((index, info), mint)| {
+                Ok(PositionReward {
+                    mint: Pubkey::new_from_array(info.mint.to_bytes()),
+                    decimals: mint_decimals(mint)?,
+                    amount: owed.rewards[index].rewards_owed,
+                })
+            })
+            .collect::<Result<_>>()?;
 
         let fees = collect_fees_quote(
             whirlpool.into(),
@@ -176,6 +216,7 @@ impl PositionSnapshot {
             fees_b: fees.fee_owed_b,
             decimals_a: mint_decimals(mint_a)?,
             decimals_b: mint_decimals(mint_b)?,
+            rewards,
         })
     }
 }
@@ -261,7 +302,7 @@ impl PositionReader {
         let spacing = whirlpool.tick_spacing;
         ensure!(spacing > 0, "Pool {pool} has no tick spacing");
 
-        let addresses = [
+        let mut addresses = vec![
             *position_address,
             pool,
             tick_array_address(&pool, position.tick_lower_index, spacing)?,
@@ -269,6 +310,8 @@ impl PositionReader {
             Pubkey::new_from_array(whirlpool.token_mint_a.to_bytes()),
             Pubkey::new_from_array(whirlpool.token_mint_b.to_bytes()),
         ];
+        let reward_mints = rewards(&whirlpool).map(|(_, info)| info.mint.to_bytes());
+        addresses.extend(reward_mints.map(Pubkey::new_from_array));
         let accounts = self
             .provider
             .get_multiple_accounts(&addresses)
@@ -280,7 +323,8 @@ impl PositionReader {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        PositionSnapshot::from_accounts(*position_address, &accounts)
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        PositionSnapshot::from_accounts(*position_address, &accounts, now)
     }
 
     /// Finds the positions of a wallet by the NFTs it holds.
@@ -332,7 +376,9 @@ mod tests {
                 fixtures::tick_array_upper(),
                 fixtures::mint(9),
                 fixtures::mint(6),
+                fixtures::mint(6),
             ],
+            0,
         )
         .unwrap()
     }
@@ -351,6 +397,11 @@ mod tests {
         assert_eq!(snapshot.fees_a, 198_876_097);
         assert_eq!(snapshot.fees_b, 11_645_205);
         assert_eq!((snapshot.decimals_a, snapshot.decimals_b), (9, 6));
+        // The pool had one reward, that ended before this position was opened
+        assert_eq!(snapshot.pool.rewards.len(), 1);
+        assert_eq!(snapshot.rewards.len(), 1);
+        assert_eq!(snapshot.rewards[0].mint, snapshot.pool.rewards[0].mint);
+        assert_eq!(snapshot.rewards[0].amount, 0);
     }
 
     #[test]

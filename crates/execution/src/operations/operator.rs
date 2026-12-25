@@ -9,7 +9,7 @@ use crate::transaction::{Simulation, TransactionManager};
 use crate::wallet::Wallet;
 use anyhow::Context;
 use async_trait::async_trait;
-use chrono::{TimeDelta, Utc};
+use chrono::{SubsecRound, TimeDelta, Utc};
 use clmm_lp_protocols::prelude::*;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -242,6 +242,76 @@ impl Operator {
         Ok(operation)
     }
 
+    /// Makes a running operation end with its position closed, instead of what it was
+    /// doing. If the position is already closed, nothing else is opened.
+    ///
+    /// Any replica can ask for it: the one that executes sees that the operation
+    /// changed, and reads it again. The transaction on its way is not lost.
+    ///
+    /// # Errors
+    /// Returns an error if the operation cannot be read or saved.
+    pub async fn close_instead(&self, id: Uuid, slippage_bps: u16) -> anyhow::Result<Operation> {
+        self.change(id, |operation| {
+            if operation.status != OperationStatus::Running || operation.closing {
+                return Ok(false);
+            }
+            operation.closing = true;
+            operation.slippage_bps = slippage_bps.min(self.limits.max_slippage_bps);
+            operation.attempts = 0;
+            operation.retry_at = None;
+            Ok(true)
+        })
+        .await
+        .map_err(Into::into)
+    }
+
+    /// Continues a failed rebalance that left its tokens in the wallet.
+    ///
+    /// # Errors
+    /// Returns an error if the operation cannot continue.
+    pub async fn retry(&self, id: Uuid) -> Result<Operation, ExecutionError> {
+        self.signer()?;
+        self.change(id, |operation| {
+            if operation.status == OperationStatus::Running {
+                return Ok(false);
+            }
+            if !operation.can_retry() {
+                return Err(ExecutionError::NotAllowed(
+                    "only a rebalance that failed after closing its position can continue"
+                        .to_string(),
+                ));
+            }
+            operation.status = OperationStatus::Running;
+            operation.attempts = 0;
+            operation.retry_at = None;
+            operation.error = None;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Changes a saved operation, also if another process is changing it.
+    async fn change(
+        &self,
+        id: Uuid,
+        change: impl Fn(&mut Operation) -> Result<bool, ExecutionError>,
+    ) -> Result<Operation, ExecutionError> {
+        for _ in 0..10 {
+            let found = self.store.get(id).await?;
+            let mut operation = found.with_context(|| format!("There is no operation {id}"))?;
+            if !change(&mut operation)? {
+                return Ok(operation);
+            }
+            operation.version += 1;
+            operation.updated_at = Utc::now().trunc_subsecs(6);
+            if self.store.save(&operation).await? {
+                self.notify(&operation);
+                return Ok(operation);
+            }
+        }
+        Err(ExecutionError::Busy)
+    }
+
     /// Continues every operation that is not finished.
     ///
     /// # Errors
@@ -265,6 +335,12 @@ impl Operator {
 
     /// Does a step. Returns whether there can be another one now.
     async fn step(&self, operation: &mut Operation) -> anyhow::Result<bool> {
+        operation.redirect();
+        if operation.status != OperationStatus::Running {
+            self.save(operation).await?;
+            self.notify(operation);
+            return Ok(false);
+        }
         let result = match operation.pending.clone() {
             Some(pending) => match self.transactions.resolve(&pending).await {
                 Ok(effects) => {
@@ -279,6 +355,7 @@ impl Operator {
         let next = match result {
             Ok(Progress::Confirmed(signature, effects)) => {
                 let received = self.received(operation, &effects);
+                operation.cost_usd += self.cost_usd(operation, &effects, received).await;
                 operation.advance(&signature, &effects, received);
                 true
             }
@@ -305,7 +382,7 @@ impl Operator {
     /// Prepares and sends the transaction of the next step.
     async fn attempt(&self, operation: &mut Operation) -> Result<Progress, ExecutionError> {
         let wallet = self.signer()?;
-        let Some(action) = self.action(&wallet.pubkey(), operation).await? else {
+        let Some(action) = Box::pin(self.action(&wallet.pubkey(), operation)).await? else {
             return Ok(Progress::Skipped);
         };
         let prepared = self
@@ -435,8 +512,22 @@ impl Operator {
             );
         }
 
-        let fee_rate = pool.fee_rate().to_f64().unwrap_or_default();
         let range = (*tick_lower, *tick_upper);
+        Box::pin(self.quote_swap(owner, &pool, held, range, operation.slippage_bps)).await
+    }
+
+    /// Builds the swap that some tokens need to fit in a range, or `None` if they
+    /// need none. It must not move the price more than the slippage.
+    async fn quote_swap(
+        &self,
+        owner: &Pubkey,
+        pool: &WhirlpoolState,
+        held: (u64, u64),
+        range: (i32, i32),
+        slippage_bps: u16,
+    ) -> Result<Option<Action>, ExecutionError> {
+        let address = pool.address.parse().context("Invalid pool address")?;
+        let fee_rate = pool.fee_rate().to_f64().unwrap_or_default();
         let Some(plan) = plan_swap(held, pool.sqrt_price, range, fee_rate) else {
             return Ok(None);
         };
@@ -447,13 +538,7 @@ impl Operator {
         };
         let swap = self
             .actions
-            .swap(
-                owner,
-                &operation.pool,
-                &mint_in,
-                plan.amount,
-                operation.slippage_bps,
-            )
+            .swap(owner, &address, &mint_in, plan.amount, slippage_bps)
             .await?;
 
         // The slippage only covers changes after the quote, not the size of the swap
@@ -462,7 +547,7 @@ impl Operator {
         let expected = plan.amount as f64 * price * (1.0 - fee_rate);
         let impact = 1.0 - swap.estimated_out as f64 / expected;
         // It is not a number if nothing was expected
-        if impact.is_nan() || impact > f64::from(operation.slippage_bps) / 10_000.0 {
+        if impact.is_nan() || impact > f64::from(slippage_bps) / 10_000.0 {
             return Err(ExecutionError::Rejected(format!(
                 "the swap would move the price {:.2}%",
                 impact * 100.0
@@ -510,10 +595,20 @@ impl Operator {
         let deposit = match request {
             OperationRequest::Open { max_a, max_b, .. }
             | OperationRequest::Increase { max_a, max_b, .. } => Some(((*max_a, *max_b), true)),
-            OperationRequest::Rebalance { position, .. } => {
+            OperationRequest::Rebalance {
+                position,
+                tick_lower,
+                tick_upper,
+                ..
+            } => {
                 let snapshot = self.positions.get_snapshot(position).await?;
                 let amount_a = snapshot.amount_a.saturating_add(snapshot.fees_a);
                 let amount_b = snapshot.amount_b.saturating_add(snapshot.fees_b);
+                // Better now than with the position already closed
+                let range = (*tick_lower, *tick_upper);
+                let swap = self.quote_swap(owner, &pool, (amount_a, amount_b), range, slippage_bps);
+                // On the heap: these futures are large, and they are nested
+                Box::pin(swap).await?;
                 Some(((amount_a, amount_b), false))
             }
             _ => None,
@@ -560,8 +655,7 @@ impl Operator {
         owner: &Pubkey,
         mut operation: Operation,
     ) -> Result<Simulation, ExecutionError> {
-        let action = self
-            .action(owner, &mut operation)
+        let action = Box::pin(self.action(owner, &mut operation))
             .await?
             .context("The operation has nothing to do")?;
         self.transactions.simulate(owner, &action).await
@@ -626,6 +720,38 @@ impl Operator {
             effects.received(&wallet, &operation.pool, &operation.mint_a),
             effects.received(&wallet, &operation.pool, &operation.mint_b),
         )
+    }
+
+    /// USD cost of a transaction: its fee and, in a swap, the value that was lost.
+    async fn cost_usd(
+        &self,
+        operation: &Operation,
+        effects: &TransactionEffects,
+        (received_a, received_b): (i128, i128),
+    ) -> Decimal {
+        let (mint_a, mint_b) = (operation.mint_a, operation.mint_b);
+        let cost = async {
+            let mints = [mint_a, mint_b, NATIVE_MINT];
+            let prices = self.prices.usd_prices(&mints).await?;
+            let price = |mint: &Pubkey| prices.get(mint).copied().context("Missing price");
+            let units = |amount: i128, decimals: u8| {
+                Decimal::try_from_i128_with_scale(amount, decimals.into())
+                    .context("The amount is too large")
+            };
+            let mut cost = units(i128::from(effects.fee), 9)? * price(&NATIVE_MINT)?;
+            if operation.step == Step::Swap {
+                let pool = self.pool(&operation.pool).await?;
+                let (decimals_a, decimals_b) = self.pools.get_decimals(&pool).await?;
+                cost -= units(received_a, decimals_a)? * price(&mint_a)?;
+                cost -= units(received_b, decimals_b)? * price(&mint_b)?;
+            }
+            anyhow::Ok(cost)
+        };
+        // The transaction is done: the operation must go on without it
+        cost.await.unwrap_or_else(|e| {
+            warn!(operation = %operation.id, error = %format!("{e:#}"), "Cannot know the cost");
+            Decimal::ZERO
+        })
     }
 
     /// Decides if a failed step is tried again.

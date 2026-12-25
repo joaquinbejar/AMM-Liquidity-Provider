@@ -176,6 +176,8 @@ where
             let (il, il_pct) = current.impermanent_loss(price)?;
             max_il_pct = max_il_pct.min(il_pct);
 
+            let (amount_a, _) = current.position.amounts(price.value)?;
+            let value = current.position.value(price.value)?;
             let action = strategy.evaluate(&StrategyContext {
                 current_price: price,
                 current_range: current.range.clone(),
@@ -184,10 +186,8 @@ where
                 steps_since_rebalance,
                 current_il_pct: il_pct,
                 total_fees_earned: fees,
+                net_pnl: value + fees - config.initial_capital,
             });
-
-            let (amount_a, _) = current.position.amounts(price.value)?;
-            let value = current.position.value(price.value)?;
 
             match action {
                 RebalanceAction::Hold => {}
@@ -359,6 +359,7 @@ fn format_reason(reason: &RebalanceReason) -> String {
         RebalanceReason::ILThreshold { il_pct } => {
             format!("IL exceeded threshold: {}%", percent(il_pct))
         }
+        RebalanceReason::MaxLoss { loss } => format!("Lost {}", loss.round_dp(2)),
         RebalanceReason::Manual => "Manual rebalance".to_string(),
     }
 }

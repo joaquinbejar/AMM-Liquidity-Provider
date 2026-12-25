@@ -14,13 +14,13 @@ pub use crate::error::{ApiError, ApiResult, ErrorResponse};
 // Models
 pub use crate::models::{
     ActionResponse, CircuitBreakerStatus, CloseAllResponse, CloseFailure, ComponentHealth,
-    CreateStrategyRequest, DecreaseRequest, HealthResponse, IncreaseRequest,
-    ListOperationsResponse, ListPoolsResponse, ListPositionsResponse, ListStrategiesResponse,
-    MessageResponse, OpenPositionRequest, OperationResponse, PnLResponse, PoolResponse,
-    PoolStateResponse, PortfolioAnalyticsResponse, PositionResponse, PositionStatus,
-    RebalanceRequest, RepeatableDecreaseRequest, ServiceStatus, SimulationRequest,
-    SimulationResponse, StrategyParameters, StrategyPerformanceResponse, StrategyResponse,
-    StrategyType, SuccessResponse, TokenResponse,
+    CreateStrategyRequest, DecisionResponse, DecreaseRequest, HealthResponse, IncreaseRequest,
+    ListDecisionsResponse, ListOperationsResponse, ListPoolsResponse, ListPositionsResponse,
+    ListStrategiesResponse, MessageResponse, OpenPositionRequest, OperationResponse, PnLResponse,
+    PoolResponse, PoolStateResponse, PortfolioAnalyticsResponse, PositionResponse, PositionStatus,
+    RealizedPnLResponse, RebalanceRequest, RepeatableDecreaseRequest, ServiceStatus,
+    SimulationRequest, SimulationResponse, StrategyParameters, StrategyPerformanceResponse,
+    StrategyResponse, StrategyResultsResponse, StrategyType, SuccessResponse, TokenResponse,
 };
 
 // Server
@@ -39,7 +39,7 @@ pub use crate::middleware::{RateLimit, RateLimiter};
 pub use crate::routes::{create_router, create_versioned_router};
 
 // Strategies
-pub use crate::store::{StoreError, Strategy, StrategyStore};
+pub use crate::store::{DecisionStore, StoreError, Strategy, StrategyStore};
 pub use crate::supervisor::Supervisor;
 
 // Authentication

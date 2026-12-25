@@ -1,6 +1,8 @@
 //! API request and response models.
 
-use clmm_lp_execution::prelude::{MonitoredPosition, Operation, OperationStatus, PositionPnL};
+use clmm_lp_execution::prelude::{
+    DecisionRecord, MonitoredPosition, Operation, OperationStatus, PositionPnL, RealizedPnL,
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -151,6 +153,11 @@ pub struct OperationResponse {
     pub amount_b: String,
     /// Fees of the transactions, in lamports.
     pub fee_lamports: u64,
+    /// Fees and value lost in the swap, in USD.
+    #[schema(value_type = String)]
+    pub cost_usd: Decimal,
+    /// Whether it can be retried: a rebalance failed with its tokens in the wallet.
+    pub can_retry: bool,
     /// Maximum slippage of each transaction, in basis points.
     pub slippage_tolerance_bps: u16,
     /// Signatures of the confirmed transactions.
@@ -187,6 +194,8 @@ impl From<&Operation> for OperationResponse {
             amount_a: operation.amount_a.to_string(),
             amount_b: operation.amount_b.to_string(),
             fee_lamports: operation.fee_lamports,
+            cost_usd: operation.cost_usd,
+            can_retry: operation.can_retry(),
             slippage_tolerance_bps: operation.slippage_bps,
             signatures: operation.signatures.clone(),
             attempts: operation.attempts,
@@ -249,7 +258,7 @@ pub struct PnLResponse {
     /// Value in USD at `tracked_since`.
     #[schema(value_type = String)]
     pub entry_value_usd: Decimal,
-    /// Unrealized PnL in USD, without fees.
+    /// Unrealized PnL in USD, without fees nor rewards.
     #[schema(value_type = String)]
     pub unrealized_pnl_usd: Decimal,
     /// Unrealized PnL percentage, without fees.
@@ -269,6 +278,12 @@ pub struct PnLResponse {
     /// Fees earned in USD.
     #[schema(value_type = String)]
     pub fees_earned_usd: Decimal,
+    /// Uncollected rewards of the pool in USD.
+    #[schema(value_type = String)]
+    pub pending_rewards_usd: Decimal,
+    /// Rewards of the pool earned in USD.
+    #[schema(value_type = String)]
+    pub rewards_earned_usd: Decimal,
     /// Impermanent loss percentage (-5 is a 5% loss).
     #[schema(value_type = String)]
     pub il_pct: Decimal,
@@ -303,6 +318,8 @@ impl PnLResponse {
             fees_earned_a: pnl.fees_earned_a,
             fees_earned_b: pnl.fees_earned_b,
             fees_earned_usd: pnl.fees_usd,
+            pending_rewards_usd: pnl.pending_rewards_usd,
+            rewards_earned_usd: pnl.rewards_usd,
             il_pct: pnl.il_pct * Decimal::ONE_HUNDRED,
             net_pnl_usd: pnl.net_pnl_usd,
             net_pnl_pct: pnl.net_pnl_pct,
@@ -427,10 +444,21 @@ pub struct StrategyParameters {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>)]
     pub rebalance_threshold_pct: Option<Decimal>,
-    /// Impermanent loss that closes the position. Default: none.
+    /// Impermanent loss that closes a position. It counts since the position was opened
+    /// or changed, so a rebalance starts again. Default: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>)]
     pub max_il_pct: Option<Decimal>,
+    /// Loss in USD that closes every position and stops the strategy. It counts since the
+    /// strategy was started, with the positions already closed and the costs. Default:
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub max_loss_usd: Option<Decimal>,
+    /// Uncollected fees and rewards in USD that are collected. Default: 10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub min_fees_to_collect_usd: Option<Decimal>,
     /// Evaluation interval in seconds. Default: 300.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_interval_secs: Option<u64>,
@@ -478,34 +506,165 @@ pub struct ListStrategiesResponse {
     pub total: usize,
 }
 
-/// Performance of the positions that a strategy manages now.
+/// Performance of the positions that a strategy manages, since tracking began. The ones
+/// already closed count too.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct StrategyPerformanceResponse {
     /// Strategy ID.
     pub strategy_id: String,
-    /// Positions in its pool.
+    /// Open positions in its pool.
     pub positions: u32,
-    /// Positions without prices, not included in the totals.
+    /// Open positions without prices, not included in the totals.
     pub unvalued_positions: u32,
     /// Current value in USD.
     #[schema(value_type = String)]
     pub total_value_usd: Decimal,
-    /// Total PnL in USD.
+    /// Total PnL in USD: the open and the realized ones, minus the costs.
     #[schema(value_type = String)]
     pub total_pnl_usd: Decimal,
-    /// Total PnL percentage.
+    /// PnL of the open positions in USD.
     #[schema(value_type = String)]
-    pub total_pnl_pct: Decimal,
-    /// Total fees earned in USD.
+    pub open_pnl_usd: Decimal,
+    /// PnL of the open positions, as a percentage of their value at the start.
+    #[schema(value_type = String)]
+    pub open_pnl_pct: Decimal,
+    /// PnL in USD of the positions that were closed, or changed.
+    #[schema(value_type = String)]
+    pub realized_pnl_usd: Decimal,
+    /// Transactions and value lost in the swaps in USD.
+    #[schema(value_type = String)]
+    pub total_costs_usd: Decimal,
+    /// Total fees earned in USD. They are part of the PnL.
     #[schema(value_type = String)]
     pub total_fees_usd: Decimal,
-    /// Mean IL percentage (-5 is a 5% loss).
+    /// Total rewards earned in USD. They are part of the PnL.
+    #[schema(value_type = String)]
+    pub total_rewards_usd: Decimal,
+    /// Total PnL in USD since the strategy was started. It is what counts for its
+    /// maximum loss. Missing until its first evaluation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub pnl_since_start_usd: Option<Decimal>,
+    /// Mean IL percentage of the open positions (-5 is a 5% loss).
     #[schema(value_type = String)]
     pub total_il_pct: Decimal,
     /// Rebalances done in its pool.
     pub rebalance_count: u32,
     /// Fees of the transactions in its pool, in lamports.
     pub total_tx_costs_lamports: u64,
+}
+
+/// What a position made until it was closed, or its liquidity changed.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RealizedPnLResponse {
+    /// Position address.
+    pub position_address: String,
+    /// Start.
+    #[schema(value_type = String)]
+    pub since: chrono::DateTime<chrono::Utc>,
+    /// End.
+    #[schema(value_type = String)]
+    pub until: chrono::DateTime<chrono::Utc>,
+    /// Value in USD at the start.
+    #[schema(value_type = String)]
+    pub entry_value_usd: Decimal,
+    /// Value in USD at the end, without fees.
+    #[schema(value_type = String)]
+    pub exit_value_usd: Decimal,
+    /// Value in USD, at the end, of holding the tokens instead.
+    #[schema(value_type = String)]
+    pub hodl_value_usd: Decimal,
+    /// Fees in USD.
+    #[schema(value_type = String)]
+    pub fees_usd: Decimal,
+    /// Rewards in USD.
+    #[schema(value_type = String)]
+    pub rewards_usd: Decimal,
+    /// Net PnL in USD. The costs of the operations are not included.
+    #[schema(value_type = String)]
+    pub net_pnl_usd: Decimal,
+}
+
+impl From<&RealizedPnL> for RealizedPnLResponse {
+    fn from(result: &RealizedPnL) -> Self {
+        Self {
+            position_address: result.position.to_string(),
+            since: result.since,
+            until: result.until,
+            entry_value_usd: result.entry_value_usd,
+            exit_value_usd: result.exit_value_usd,
+            hodl_value_usd: result.hodl_value_usd,
+            fees_usd: result.fees_usd,
+            rewards_usd: result.rewards_usd,
+            net_pnl_usd: result.net_usd(),
+        }
+    }
+}
+
+/// Results of the positions of a strategy that are over.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StrategyResultsResponse {
+    /// Last results, newest first.
+    pub results: Vec<RealizedPnLResponse>,
+    /// Total count.
+    pub total: usize,
+}
+
+/// What a strategy decided about a position, and why.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DecisionResponse {
+    /// Identifier.
+    pub id: String,
+    /// Position address.
+    pub position_address: String,
+    /// Action: hold, rebalance, close or collect.
+    pub action: String,
+    /// Why, with the values of the last time.
+    pub reason: String,
+    /// What happened: held, delayed, logged, simulated, done, started, failed or ignored.
+    pub outcome: String,
+    /// More about what happened: an error, or the cost of a rebalance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Operation that it started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    /// Position that replaced it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_position_address: Option<String>,
+    /// First time.
+    #[schema(value_type = String)]
+    pub first_at: chrono::DateTime<chrono::Utc>,
+    /// Last time.
+    #[schema(value_type = String)]
+    pub last_at: chrono::DateTime<chrono::Utc>,
+    /// Times in a row.
+    pub times: u32,
+}
+
+impl From<&DecisionRecord> for DecisionResponse {
+    fn from(decision: &DecisionRecord) -> Self {
+        Self {
+            id: decision.id.to_string(),
+            position_address: decision.position.to_string(),
+            action: decision.action.clone(),
+            reason: decision.reason.clone(),
+            outcome: decision.outcome.as_str().to_string(),
+            detail: decision.detail.clone(),
+            operation_id: decision.operation.map(|id| id.to_string()),
+            new_position_address: decision.new_position.map(|p| p.to_string()),
+            first_at: decision.first_at,
+            last_at: decision.last_at,
+            times: decision.times,
+        }
+    }
+}
+
+/// Decisions of a strategy.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ListDecisionsResponse {
+    /// Last decisions, newest first.
+    pub decisions: Vec<DecisionResponse>,
 }
 
 // ============================================================================
@@ -638,6 +797,9 @@ pub struct PortfolioAnalyticsResponse {
     /// Total fees earned in USD.
     #[schema(value_type = String)]
     pub total_fees_usd: Decimal,
+    /// Total rewards earned in USD.
+    #[schema(value_type = String)]
+    pub total_rewards_usd: Decimal,
     /// Total IL percentage.
     #[schema(value_type = String)]
     pub total_il_pct: Decimal,

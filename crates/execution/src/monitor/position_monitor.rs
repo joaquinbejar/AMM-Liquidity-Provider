@@ -1,6 +1,6 @@
 //! Position monitor for real-time tracking.
 
-use super::{PnLBaseline, PnLTracker, PositionPnL};
+use super::{PnLBaseline, PnLTracker, PositionPnL, RealizedPnL};
 use crate::alerts::{Alert, MultiNotifier, Notifier, RuleContext, RulesEngine};
 use crate::emergency::CircuitBreaker;
 use crate::sync::{AccountListener, AccountUpdate};
@@ -54,15 +54,76 @@ pub trait PriceSource: Send + Sync {
     async fn usd_prices(&self, mints: &[Pubkey]) -> anyhow::Result<HashMap<Pubkey, Decimal>>;
 }
 
-/// Keeps the PnL baselines between restarts, and shares them between replicas.
+/// Keeps the PnL between restarts, and shares it between replicas: where the one of
+/// each position starts, and the results of the ones that are over.
 #[async_trait]
 pub trait BaselineStore: Send + Sync {
     /// Loads every baseline.
     async fn load(&self) -> anyhow::Result<HashMap<Pubkey, PnLBaseline>>;
     /// Saves the baseline of a position.
     async fn save(&self, position: &Pubkey, baseline: &PnLBaseline) -> anyhow::Result<()>;
-    /// Forgets a position.
+    /// Forgets the baseline of a position.
     async fn remove(&self, position: &Pubkey) -> anyhow::Result<()>;
+    /// Adds a result. The same one, by position and start, is only added once.
+    async fn record(&self, result: &RealizedPnL) -> anyhow::Result<()>;
+    /// Returns the results of a pool, newest first.
+    async fn realized(&self, pool: &Pubkey) -> anyhow::Result<Vec<RealizedPnL>>;
+}
+
+/// PnL in memory: a restart forgets it.
+#[derive(Default)]
+pub struct MemoryBaselineStore {
+    baselines: RwLock<HashMap<Pubkey, PnLBaseline>>,
+    results: RwLock<Vec<RealizedPnL>>,
+}
+
+#[async_trait]
+impl BaselineStore for MemoryBaselineStore {
+    async fn load(&self) -> anyhow::Result<HashMap<Pubkey, PnLBaseline>> {
+        Ok(self.baselines.read().await.clone())
+    }
+
+    async fn save(&self, position: &Pubkey, baseline: &PnLBaseline) -> anyhow::Result<()> {
+        let mut baselines = self.baselines.write().await;
+        baselines.insert(*position, baseline.clone());
+        Ok(())
+    }
+
+    async fn remove(&self, position: &Pubkey) -> anyhow::Result<()> {
+        self.baselines.write().await.remove(position);
+        Ok(())
+    }
+
+    async fn record(&self, result: &RealizedPnL) -> anyhow::Result<()> {
+        let mut results = self.results.write().await;
+        let key = |r: &RealizedPnL| (r.position, r.since);
+        if !results.iter().any(|r| key(r) == key(result)) {
+            results.push(result.clone());
+        }
+        Ok(())
+    }
+
+    async fn realized(&self, pool: &Pubkey) -> anyhow::Result<Vec<RealizedPnL>> {
+        let results = self.results.read().await;
+        let mut results: Vec<_> = results
+            .iter()
+            .filter(|r| r.pool == *pool)
+            .cloned()
+            .collect();
+        results.sort_by_key(|r| std::cmp::Reverse(r.until));
+        Ok(results)
+    }
+}
+
+/// Positions of a pool, open and over, at the same moment.
+#[derive(Debug, Clone, Default)]
+pub struct PoolPositions {
+    /// Open positions.
+    pub open: Vec<MonitoredPosition>,
+    /// Results of the ones that are over, newest first.
+    pub realized: Vec<RealizedPnL>,
+    /// Last time that everything was up to date.
+    pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Something that happened to a monitored position.
@@ -107,8 +168,10 @@ pub struct PositionMonitor {
     prices: Option<Arc<dyn PriceSource>>,
     /// PnL baselines.
     pnl_tracker: Mutex<PnLTracker>,
-    /// Where the baselines are kept. Without it, they last until the restart.
-    baselines: Option<Arc<dyn BaselineStore>>,
+    /// Where the PnL is kept.
+    baselines: Arc<dyn BaselineStore>,
+    /// Last update without errors.
+    updated_at: RwLock<Option<chrono::DateTime<chrono::Utc>>>,
     /// Whether this process saves baselines and sends alerts. Only one replica
     /// must do it, but all of them can show positions.
     leader: Arc<AtomicBool>,
@@ -135,7 +198,8 @@ impl PositionMonitor {
             wallets: Vec::new(),
             prices: None,
             pnl_tracker: Mutex::new(PnLTracker::new()),
-            baselines: None,
+            baselines: Arc::new(MemoryBaselineStore::default()),
+            updated_at: RwLock::default(),
             leader: Arc::new(AtomicBool::new(true)),
             rules: Mutex::new(RulesEngine::from_config(&config)),
             notifiers: MultiNotifier::new(),
@@ -163,7 +227,7 @@ impl PositionMonitor {
     /// Keeps the PnL baselines in a store.
     #[must_use]
     pub fn with_baselines(mut self, store: Arc<dyn BaselineStore>) -> Self {
-        self.baselines = Some(store);
+        self.baselines = store;
         self
     }
 
@@ -219,18 +283,31 @@ impl PositionMonitor {
             .write()
             .await
             .insert(position.address, position);
+        *self.updated_at.write().await = Some(chrono::Utc::now());
     }
 
     /// Removes a position from monitoring.
     pub async fn remove_position(&self, position_address: &Pubkey) {
-        self.positions.write().await.remove(position_address);
-        self.pnl_tracker.lock().await.remove(position_address);
+        let known = {
+            let mut tracker = self.pnl_tracker.lock().await;
+            tracker.finish(position_address);
+            self.save_realized(&mut tracker).await;
+            let saved = !tracker
+                .realized()
+                .iter()
+                .any(|r| r.position == *position_address);
+            // If its result was not saved, the baseline is needed to try again
+            if self.is_leader()
+                && saved
+                && let Err(e) = self.baselines.remove(position_address).await
+            {
+                warn!(position = %position_address, error = %e, "Failed to forget the baseline");
+            }
+            self.positions.write().await.remove(position_address)
+        };
         self.rules.lock().await.forget(position_address);
-        if let Some(store) = &self.baselines
-            && self.is_leader()
-            && let Err(e) = store.remove(position_address).await
-        {
-            warn!(position = %position_address, error = %e, "Failed to forget the baseline");
+        if known.is_none() {
+            return;
         }
 
         info!(
@@ -244,6 +321,31 @@ impl PositionMonitor {
     pub async fn get_positions(&self) -> Vec<MonitoredPosition> {
         let positions = self.positions.read().await;
         positions.values().cloned().collect()
+    }
+
+    /// Gets the positions of a pool, open and over. A position is never in both lists,
+    /// nor missing from them.
+    ///
+    /// # Errors
+    /// Returns an error if the store fails.
+    pub async fn pool_positions(&self, pool: &Pubkey) -> anyhow::Result<PoolPositions> {
+        let tracker = self.pnl_tracker.lock().await;
+        let mut realized = self.baselines.realized(pool).await?;
+        for result in tracker.realized().iter().filter(|r| r.pool == *pool) {
+            if !realized
+                .iter()
+                .any(|r| (r.position, r.since) == (result.position, result.since))
+            {
+                realized.insert(0, result.clone());
+            }
+        }
+        let positions = self.positions.read().await;
+        let open = positions.values().filter(|p| p.pool == *pool);
+        Ok(PoolPositions {
+            open: open.cloned().collect(),
+            realized,
+            updated_at: *self.updated_at.read().await,
+        })
     }
 
     /// Gets a specific position.
@@ -272,12 +374,14 @@ impl PositionMonitor {
             match self.position_reader.get_positions_by_owner(wallet).await {
                 Ok(found) => {
                     let found: HashSet<Pubkey> = found.into_iter().collect();
-                    let gone: Vec<Pubkey> = targets
+                    let owned = targets
                         .iter()
-                        .filter(|(address, owner)| {
-                            **owner == Some(*wallet) && !found.contains(*address)
-                        })
-                        .map(|(address, _)| *address)
+                        .filter(|(_, owner)| **owner == Some(*wallet))
+                        .map(|(address, _)| *address);
+                    // Some can have been closed while nobody was looking
+                    let gone: HashSet<Pubkey> = owned
+                        .chain(self.pnl_tracker.lock().await.owned_by(wallet))
+                        .filter(|address| !found.contains(address))
                         .collect();
                     for address in gone {
                         targets.remove(&address);
@@ -313,6 +417,7 @@ impl PositionMonitor {
         if !errors.is_empty() {
             anyhow::bail!(errors.join("; "));
         }
+        *self.updated_at.write().await = Some(chrono::Utc::now());
         Ok(())
     }
 
@@ -373,19 +478,16 @@ impl PositionMonitor {
 
         // Without the saved baselines, valuing would start new ones and lose the
         // PnL: it is better to keep the last values for now
-        let saved = match &self.baselines {
-            Some(store) => match store.load().await {
-                Ok(saved) => saved,
-                Err(e) => {
-                    warn!(error = %e, "Failed to load the PnL baselines");
-                    errors.push(format!("baselines: {e:#}"));
-                    for snapshot in snapshots {
-                        self.apply(snapshot, &HashMap::new()).await;
-                    }
-                    anyhow::bail!(errors.join("; "));
+        let saved = match self.baselines.load().await {
+            Ok(saved) => saved,
+            Err(e) => {
+                warn!(error = %e, "Failed to load the PnL baselines");
+                errors.push(format!("baselines: {e:#}"));
+                for snapshot in snapshots {
+                    self.apply(snapshot, &HashMap::new()).await;
                 }
-            },
-            None => HashMap::new(),
+                anyhow::bail!(errors.join("; "));
+            }
         };
         self.pnl_tracker.lock().await.restore(saved.clone());
 
@@ -419,14 +521,36 @@ impl PositionMonitor {
         position: &Pubkey,
         saved: Option<&PnLBaseline>,
     ) -> anyhow::Result<()> {
-        let Some(store) = self.baselines.as_ref().filter(|_| self.is_leader()) else {
+        if !self.is_leader() {
             return Ok(());
-        };
-        let current = self.pnl_tracker.lock().await.baseline(position).cloned();
-        match current {
-            Some(current) if saved != Some(&current) => store.save(position, &current).await,
+        }
+        let tracker = self.pnl_tracker.lock().await;
+        // The new baseline would hide a result that is not saved yet
+        if tracker.realized().iter().any(|r| r.position == *position) {
+            anyhow::bail!("its last result is not saved");
+        }
+        match tracker.baseline(position) {
+            Some(current) if saved != Some(current) => self.baselines.save(position, current).await,
             _ => Ok(()),
         }
+    }
+
+    /// Saves the results of the positions that are over. The ones that fail stay in
+    /// the tracker.
+    async fn save_realized(&self, tracker: &mut PnLTracker) {
+        let results = tracker.take_realized();
+        // The leader sees the same changes, and saves them
+        if !self.is_leader() {
+            return;
+        }
+        let mut failed = Vec::new();
+        for result in results {
+            if let Err(e) = self.baselines.record(&result).await {
+                warn!(position = %result.position, error = %e, "Failed to save the PnL");
+                failed.push(result);
+            }
+        }
+        tracker.put_back(failed);
     }
 
     fn is_leader(&self) -> bool {
@@ -443,7 +567,12 @@ impl PositionMonitor {
         };
         let mints: HashSet<Pubkey> = snapshots
             .iter()
-            .flat_map(|s| [s.pool.token_mint_a, s.pool.token_mint_b])
+            .flat_map(|s| {
+                let rewards = s.rewards.iter().map(|r| r.mint);
+                [s.pool.token_mint_a, s.pool.token_mint_b]
+                    .into_iter()
+                    .chain(rewards)
+            })
             .collect();
         if mints.is_empty() {
             return Ok(HashMap::new());
@@ -461,12 +590,10 @@ impl PositionMonitor {
             .is_tick_in_range(snapshot.position.tick_lower, snapshot.position.tick_upper);
         let previous = self.get_position(&address).await;
 
-        let price_a = prices.get(&snapshot.pool.token_mint_a);
-        let price_b = prices.get(&snapshot.pool.token_mint_b);
-        let valued = match (price_a, price_b) {
-            (Some(a), Some(b)) => self.pnl_tracker.lock().await.update(&snapshot, *a, *b, now),
-            _ => None,
-        };
+        // Held until the position is stored: see `pool_positions`
+        let mut tracker = self.pnl_tracker.lock().await;
+        let valued = tracker.update(&snapshot, prices, now);
+        self.save_realized(&mut tracker).await;
         // Without prices keep the last value: `valued_at` tells how old it is
         let fresh = valued.is_some();
         let pnl = valued.unwrap_or_else(|| {
@@ -486,6 +613,7 @@ impl PositionMonitor {
             .write()
             .await
             .insert(address, position.clone());
+        drop(tracker);
 
         let context = RuleContext {
             position: address,
@@ -603,7 +731,7 @@ pub struct PortfolioMetrics {
 
 #[cfg(test)]
 mod tests {
-    use super::super::pnl_tracker::tests::snapshot;
+    use super::super::pnl_tracker::tests::{prices as usd_prices, snapshot};
     use super::*;
     use crate::alerts::AlertType;
     use crate::emergency::{CircuitBreakerConfig, CircuitState};
@@ -627,10 +755,7 @@ mod tests {
     }
 
     fn prices(snapshot: &PositionSnapshot) -> HashMap<Pubkey, Decimal> {
-        HashMap::from([
-            (snapshot.pool.token_mint_a, dec!(50)),
-            (snapshot.pool.token_mint_b, dec!(1)),
-        ])
+        usd_prices(snapshot, dec!(50), dec!(1))
     }
 
     #[tokio::test]
@@ -675,27 +800,9 @@ mod tests {
         assert_eq!(stale.valued_at, valued.valued_at);
     }
 
-    #[derive(Default)]
-    struct MemoryBaselines(StdMutex<HashMap<Pubkey, PnLBaseline>>);
-
-    #[async_trait]
-    impl BaselineStore for MemoryBaselines {
-        async fn load(&self) -> anyhow::Result<HashMap<Pubkey, PnLBaseline>> {
-            Ok(self.0.lock().unwrap().clone())
-        }
-        async fn save(&self, position: &Pubkey, baseline: &PnLBaseline) -> anyhow::Result<()> {
-            self.0.lock().unwrap().insert(*position, baseline.clone());
-            Ok(())
-        }
-        async fn remove(&self, position: &Pubkey) -> anyhow::Result<()> {
-            self.0.lock().unwrap().remove(position);
-            Ok(())
-        }
-    }
-
     #[tokio::test]
     async fn only_the_leader_saves_baselines() {
-        let store = Arc::new(MemoryBaselines::default());
+        let store = Arc::new(MemoryBaselineStore::default());
         let leader = Arc::new(AtomicBool::new(false));
         let monitor = monitor()
             .0
@@ -714,6 +821,29 @@ mod tests {
 
         monitor.remove_position(&address).await;
         assert!(store.load().await.unwrap().is_empty());
+        assert_eq!(
+            store.realized(&snapshot.position.pool).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn the_pnl_of_a_pool_is_the_same_after_closing_a_position() {
+        let monitor = monitor().0;
+        let snapshot = snapshot(1_000_000_000, 0);
+        let pool = snapshot.position.pool;
+        monitor.apply(snapshot.clone(), &prices(&snapshot)).await;
+        let cheaper = usd_prices(&snapshot, dec!(40), dec!(1));
+        monitor.apply(snapshot.clone(), &cheaper).await;
+
+        let before = monitor.pool_positions(&pool).await.unwrap();
+        assert_eq!(before.open[0].pnl.net_pnl_usd, dec!(-10));
+        assert!(before.realized.is_empty());
+
+        monitor.remove_position(&snapshot.position.address).await;
+        let after = monitor.pool_positions(&pool).await.unwrap();
+        assert!(after.open.is_empty());
+        assert_eq!(after.realized[0].net_usd(), dec!(-10));
     }
 
     #[tokio::test(start_paused = true)]

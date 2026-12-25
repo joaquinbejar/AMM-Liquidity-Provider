@@ -46,6 +46,11 @@ pub enum RebalanceReason {
         /// Current IL percentage.
         il_pct: Decimal,
     },
+    /// The strategy lost too much since it started.
+    MaxLoss {
+        /// Loss, as a positive amount.
+        loss: Decimal,
+    },
     /// Manual or other reason.
     Manual,
 }
@@ -67,6 +72,8 @@ pub struct StrategyContext {
     pub current_il_pct: Decimal,
     /// Total fees earned so far.
     pub total_fees_earned: Decimal,
+    /// Value and fees minus the initial capital. The cost of the rebalances counts.
+    pub net_pnl: Decimal,
 }
 
 impl StrategyContext {
@@ -131,6 +138,7 @@ mod tests {
             steps_since_rebalance: 5,
             current_il_pct: dec!(-0.02),
             total_fees_earned: dec!(50),
+            net_pnl: dec!(0),
         }
     }
 

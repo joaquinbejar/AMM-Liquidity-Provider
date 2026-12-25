@@ -3,6 +3,7 @@
 use super::{Operation, OperationRequest, OperationStatus};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
 use solana_sdk::pubkey::Pubkey;
 use std::collections::HashMap;
 use tokio::sync::RwLock;
@@ -25,9 +26,19 @@ pub trait OperationStore: Send + Sync {
     async fn running(&self) -> anyhow::Result<Vec<Operation>>;
     /// Returns when a rebalance opened this position, if one did.
     async fn rebalanced_at(&self, position: &Pubkey) -> anyhow::Result<Option<DateTime<Utc>>>;
-    /// Returns the rebalances done in a pool, and the lamports paid by all of its
-    /// operations.
-    async fn totals(&self, pool: &Pubkey) -> anyhow::Result<(u32, u64)>;
+    /// Returns what the operations of a pool did and cost.
+    async fn totals(&self, pool: &Pubkey) -> anyhow::Result<PoolTotals>;
+}
+
+/// What the operations of a pool did and cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolTotals {
+    /// Rebalances done.
+    pub rebalances: u32,
+    /// Fees of the transactions, in lamports.
+    pub fee_lamports: u64,
+    /// Fees and value lost in the swaps, in USD. It counts since 0.4.0.
+    pub cost_usd: Decimal,
 }
 
 /// Operations in memory: a restart forgets them.
@@ -101,17 +112,17 @@ impl OperationStore for MemoryOperationStore {
             .map(|o| o.updated_at))
     }
 
-    async fn totals(&self, pool: &Pubkey) -> anyhow::Result<(u32, u64)> {
+    async fn totals(&self, pool: &Pubkey) -> anyhow::Result<PoolTotals> {
         let operations = self.0.read().await;
-        let of_pool = operations.values().filter(|o| o.pool == *pool);
-        Ok(of_pool.fold((0, 0), |(rebalances, lamports), o| {
-            let rebalanced = o.status == OperationStatus::Done
-                && matches!(o.request, OperationRequest::Rebalance { .. });
-            (
-                rebalances + u32::from(rebalanced),
-                lamports + o.fee_lamports,
-            )
-        }))
+        let mut totals = PoolTotals::default();
+        for operation in operations.values().filter(|o| o.pool == *pool) {
+            let rebalanced = operation.status == OperationStatus::Done
+                && matches!(operation.request, OperationRequest::Rebalance { .. });
+            totals.rebalances += u32::from(rebalanced);
+            totals.fee_lamports += operation.fee_lamports;
+            totals.cost_usd += operation.cost_usd;
+        }
+        Ok(totals)
     }
 }
 

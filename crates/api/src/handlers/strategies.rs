@@ -2,18 +2,24 @@
 
 use crate::error::{ApiError, ApiResult, ErrorResponse};
 use crate::models::{
-    CreateStrategyRequest, ListStrategiesResponse, MessageResponse, StrategyPerformanceResponse,
-    StrategyResponse,
+    CreateStrategyRequest, DecisionResponse, ListDecisionsResponse, ListStrategiesResponse,
+    MessageResponse, RealizedPnLResponse, StrategyPerformanceResponse, StrategyResponse,
+    StrategyResultsResponse,
 };
 use crate::state::AppState;
 use crate::store::Strategy;
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
+use chrono::Utc;
+use clmm_lp_execution::prelude::{PoolPnL, PoolPositions};
 use rust_decimal::Decimal;
+use serde::Deserialize;
+use solana_sdk::pubkey::Pubkey;
 use tracing::info;
+use utoipa::IntoParams;
 use uuid::Uuid;
 
 fn not_found() -> ApiError {
@@ -223,7 +229,25 @@ async fn set_running(state: &AppState, id: &str, running: bool) -> ApiResult<Str
     Ok(strategy)
 }
 
-/// Get the performance of the positions of a strategy.
+/// Positions of the pool of a strategy, and the wallet whose positions it manages. A dry
+/// run includes the ones of other wallets.
+async fn managed(
+    state: &AppState,
+    strategy: &Strategy,
+) -> ApiResult<(Pubkey, PoolPositions, Option<Pubkey>)> {
+    let pool = strategy.settings.pool_address.parse();
+    let pool = pool.map_err(|_| ApiError::internal("The strategy has an invalid pool"))?;
+    let positions = state.monitor.pool_positions(&pool).await;
+    let positions = positions.map_err(ApiError::from_store)?;
+    let dry_run = state.dry_run || strategy.settings.dry_run;
+    Ok((
+        pool,
+        positions,
+        state.operator.wallet().filter(|_| !dry_run),
+    ))
+}
+
+/// Get the performance of the positions of a strategy, open and closed.
 #[utoipa::path(
     get,
     path = "/strategies/{id}/performance",
@@ -240,36 +264,103 @@ pub async fn get_strategy_performance(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<StrategyPerformanceResponse>> {
-    let pool = find(&state, &id).await?.settings.pool_address;
-    let mut positions = state.monitor.get_positions().await;
-    positions.retain(|p| p.pool.to_string() == pool);
-    let total = positions.len();
-
-    let address = pool
-        .parse()
-        .map_err(|_| ApiError::internal("The strategy has an invalid pool"))?;
-    let totals = state.operator.store().totals(&address).await;
-    let (rebalance_count, total_tx_costs_lamports) = totals.map_err(ApiError::from_store)?;
-
-    positions.retain(|p| p.pnl.valued_at.is_some());
-    let sum = |value: fn(&clmm_lp_execution::prelude::PositionPnL) -> Decimal| {
-        positions.iter().map(|p| value(&p.pnl)).sum::<Decimal>()
-    };
-    let percent = |value: Decimal, total: Decimal| {
-        value.checked_div(total).unwrap_or_default() * Decimal::ONE_HUNDRED
-    };
-    let total_pnl_usd = sum(|pnl| pnl.net_pnl_usd);
+    let strategy = find(&state, &id).await?;
+    let (pool, positions, owner) = managed(&state, &strategy).await?;
+    let totals = state.operator.store().totals(&pool).await;
+    let totals = totals.map_err(ApiError::from_store)?;
+    let pnl = PoolPnL::new(&positions, &totals, owner, Utc::now());
+    let open_pnl_pct = pnl.open_usd.checked_div(pnl.entry_value_usd);
 
     Ok(Json(StrategyPerformanceResponse {
         strategy_id: id,
-        positions: total as u32,
-        unvalued_positions: (total - positions.len()) as u32,
-        total_value_usd: sum(|pnl| pnl.current_value_usd),
-        total_pnl_usd,
-        total_pnl_pct: percent(total_pnl_usd, sum(|pnl| pnl.entry_value_usd)),
-        total_fees_usd: sum(|pnl| pnl.fees_usd),
-        total_il_pct: percent(sum(|pnl| pnl.il_pct), Decimal::from(positions.len())),
-        rebalance_count,
-        total_tx_costs_lamports,
+        positions: pnl.positions,
+        unvalued_positions: pnl.unvalued,
+        total_value_usd: pnl.value_usd,
+        total_pnl_usd: pnl.net_usd(),
+        open_pnl_usd: pnl.open_usd,
+        open_pnl_pct: open_pnl_pct.unwrap_or_default() * Decimal::ONE_HUNDRED,
+        realized_pnl_usd: pnl.realized_usd,
+        total_costs_usd: pnl.cost_usd,
+        total_fees_usd: pnl.fees_usd,
+        total_rewards_usd: pnl.rewards_usd,
+        pnl_since_start_usd: strategy.pnl_start.map(|start| pnl.net_usd() - start),
+        total_il_pct: pnl.il_pct * Decimal::ONE_HUNDRED,
+        rebalance_count: totals.rebalances,
+        total_tx_costs_lamports: totals.fee_lamports,
+    }))
+}
+
+/// Parameters of the lists of a strategy.
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct HistoryQuery {
+    /// Maximum number of elements, up to 500. Default: 50.
+    pub limit: Option<u32>,
+}
+
+impl HistoryQuery {
+    fn limit(&self) -> u32 {
+        self.limit.unwrap_or(50).min(500)
+    }
+}
+
+/// List what the positions of a strategy made until they were closed or changed.
+#[utoipa::path(
+    get,
+    path = "/strategies/{id}/results",
+    tag = "Strategies",
+    params(
+        ("id" = String, Path, description = "Strategy ID"),
+        HistoryQuery
+    ),
+    responses(
+        (status = 200, description = "Last results, newest first", body = StrategyResultsResponse),
+        (status = 404, description = "Strategy not found", body = ErrorResponse)
+    )
+)]
+pub async fn list_strategy_results(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<HistoryQuery>,
+) -> ApiResult<Json<StrategyResultsResponse>> {
+    let strategy = find(&state, &id).await?;
+    let (_, positions, owner) = managed(&state, &strategy).await?;
+    let mut results = positions.realized;
+    results.retain(|r| owner.is_none() || r.owner == owner);
+
+    Ok(Json(StrategyResultsResponse {
+        total: results.len(),
+        results: results
+            .iter()
+            .take(query.limit() as usize)
+            .map(RealizedPnLResponse::from)
+            .collect(),
+    }))
+}
+
+/// List what a strategy decided, and why. The same decision in a row is only listed
+/// once.
+#[utoipa::path(
+    get,
+    path = "/strategies/{id}/decisions",
+    tag = "Strategies",
+    params(
+        ("id" = String, Path, description = "Strategy ID"),
+        HistoryQuery
+    ),
+    responses(
+        (status = 200, description = "Last decisions, newest first", body = ListDecisionsResponse),
+        (status = 404, description = "Strategy not found", body = ErrorResponse)
+    )
+)]
+pub async fn list_strategy_decisions(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<HistoryQuery>,
+) -> ApiResult<Json<ListDecisionsResponse>> {
+    let strategy = find(&state, &id).await?;
+    let decisions = state.decisions.recent(strategy.id, query.limit()).await;
+    let decisions = decisions.map_err(ApiError::from_store)?;
+    Ok(Json(ListDecisionsResponse {
+        decisions: decisions.iter().map(DecisionResponse::from).collect(),
     }))
 }

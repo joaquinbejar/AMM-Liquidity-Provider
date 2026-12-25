@@ -26,7 +26,8 @@ pub enum RebalanceRule {
 pub struct DecisionConfig {
     /// When to rebalance.
     pub rule: RebalanceRule,
-    /// Impermanent loss that closes the position, as a positive fraction.
+    /// Impermanent loss that closes a position, as a positive fraction. It counts since
+    /// the position was opened or changed: a rebalance starts again.
     pub max_il: Option<Decimal>,
     /// Minimum time between rebalances in hours.
     pub min_rebalance_interval_hours: u64,
@@ -34,7 +35,7 @@ pub struct DecisionConfig {
     pub range_width_pct: Decimal,
     /// Whether to auto-collect fees.
     pub auto_collect_fees: bool,
-    /// Minimum fees to collect in USD.
+    /// Minimum fees and rewards to collect in USD.
     pub min_fees_to_collect: Decimal,
 }
 
@@ -49,6 +50,14 @@ impl Default for DecisionConfig {
             min_fees_to_collect: Decimal::new(10, 0), // $10
         }
     }
+}
+
+/// Percentage of a fraction, for people.
+fn percent(fraction: Decimal) -> String {
+    format!(
+        "{}%",
+        (fraction * Decimal::ONE_HUNDRED).round_dp(2).normalize()
+    )
 }
 
 /// Context for making decisions.
@@ -75,8 +84,8 @@ impl DecisionEngine {
         Self { config }
     }
 
-    /// Makes a decision for a position.
-    pub fn decide(&self, context: &DecisionContext) -> Decision {
+    /// Makes a decision for a position, and says why.
+    pub fn decide(&self, context: &DecisionContext) -> (Decision, String) {
         let position = &context.position;
         let pool = &context.pool;
 
@@ -89,45 +98,82 @@ impl DecisionEngine {
 
         // Only losses count: rounding can leave a tiny gain
         let loss = -position.pnl.il_pct;
-        if self.config.max_il.is_some_and(|max| loss > max) {
-            debug!("IL exceeds the maximum, recommending close");
-            return Decision::Close;
+        let il = format!(
+            "The impermanent loss is {}",
+            percent(loss.max(Decimal::ZERO))
+        );
+        if let Some(max) = self.config.max_il.filter(|max| loss > *max) {
+            return (
+                Decision::Close,
+                format!("{il}, over the maximum of {}", percent(max)),
+            );
         }
 
-        // Check for fee collection
-        if self.config.auto_collect_fees
-            && position.pnl.pending_fees_usd > self.config.min_fees_to_collect
-        {
-            debug!("Fees exceed threshold, recommending collection");
-            return Decision::CollectFees;
-        }
-
-        let must_rebalance = match self.config.rule {
-            RebalanceRule::Never => false,
-            RebalanceRule::Periodic => true,
-            RebalanceRule::Threshold(max) => {
-                !position.in_range
-                    || distance_to_center(
-                        pool.tick_current,
-                        position.on_chain.tick_lower,
-                        position.on_chain.tick_upper,
-                    ) >= max.to_f64().unwrap_or(f64::INFINITY)
+        let distance = distance_to_center(
+            pool.tick_current,
+            position.on_chain.tick_lower,
+            position.on_chain.tick_upper,
+        );
+        let out = "The price is out of the range".to_string();
+        let away = format!(
+            "The price is {:.2}% away from the center of the range",
+            distance * 100.0
+        );
+        let (must_rebalance, reason) = match self.config.rule {
+            RebalanceRule::Never if position.in_range => {
+                (false, "The price is in the range".to_string())
             }
-            RebalanceRule::ILLimit(max) => !position.in_range || loss >= max,
+            RebalanceRule::Never => (false, format!("{out}, and this type never moves it")),
+            RebalanceRule::Periodic => (true, "The range is moved at intervals".to_string()),
+            _ if !position.in_range => (true, out),
+            RebalanceRule::Threshold(max) => (
+                distance >= max.to_f64().unwrap_or(f64::INFINITY),
+                format!("{away}, and the limit is {}", percent(max)),
+            ),
+            RebalanceRule::ILLimit(max) => (
+                loss >= max,
+                format!("{il}, and the limit is {}", percent(max)),
+            ),
         };
-        if must_rebalance
-            && context.hours_since_rebalance >= self.config.min_rebalance_interval_hours
-        {
+        let (hours, wait) = (
+            context.hours_since_rebalance,
+            self.config.min_rebalance_interval_hours,
+        );
+        if must_rebalance && hours >= wait {
             let (new_tick_lower, new_tick_upper) = self.calculate_new_range(pool);
             debug!(new_tick_lower, new_tick_upper, "Recommending rebalance");
-            return Decision::Rebalance {
-                new_tick_lower,
-                new_tick_upper,
-            };
+            return (
+                Decision::Rebalance {
+                    new_tick_lower,
+                    new_tick_upper,
+                },
+                reason,
+            );
         }
 
-        // Default: hold
-        Decision::Hold
+        // After the rebalance, that collects them too
+        if let Some(reason) = self.must_collect(position) {
+            return (Decision::CollectFees, reason);
+        }
+        let reason = if must_rebalance {
+            format!("{reason}. The last change was {hours} hours ago, and the minimum is {wait}")
+        } else {
+            reason
+        };
+        (Decision::Hold, reason)
+    }
+
+    /// Why the fees of a position must be collected, if they must.
+    pub(super) fn must_collect(&self, position: &MonitoredPosition) -> Option<String> {
+        let pending = position.pnl.pending_fees_usd + position.pnl.pending_rewards_usd;
+        let min = self.config.min_fees_to_collect;
+        (self.config.auto_collect_fees && pending > min).then(|| {
+            format!(
+                "There are {:.2} USD of uncollected fees and rewards, and the minimum is {}",
+                pending,
+                min.normalize()
+            )
+        })
     }
 
     /// Calculates a new range centered on current price.
@@ -209,6 +255,7 @@ mod tests {
             protocol_fee_rate_bps: 0,
             fee_growth_global_a: 0,
             fee_growth_global_b: 0,
+            rewards: vec![],
         };
 
         DecisionContext {
@@ -223,7 +270,7 @@ mod tests {
         let engine = DecisionEngine::default();
         let context = create_test_context(true, Decimal::ZERO);
 
-        let decision = engine.decide(&context);
+        let (decision, _) = engine.decide(&context);
         assert!(matches!(decision, Decision::Hold));
     }
 
@@ -232,7 +279,7 @@ mod tests {
         let engine = DecisionEngine::default();
         let context = create_test_context(false, Decimal::ZERO);
 
-        let decision = engine.decide(&context);
+        let (decision, _) = engine.decide(&context);
         assert!(matches!(decision, Decision::Rebalance { .. }));
     }
 
@@ -241,7 +288,7 @@ mod tests {
         let engine = DecisionEngine::default();
         let context = create_test_context(true, Decimal::new(-20, 2)); // 20% IL
 
-        let decision = engine.decide(&context);
+        let (decision, _) = engine.decide(&context);
         assert!(matches!(decision, Decision::Close));
     }
 
@@ -251,7 +298,7 @@ mod tests {
             max_il: None,
             ..DecisionConfig::default()
         });
-        matches!(engine.decide(context), Decision::Rebalance { .. })
+        matches!(engine.decide(context).0, Decision::Rebalance { .. })
     }
 
     #[test]
@@ -276,6 +323,22 @@ mod tests {
             let actual = [&quiet, &out, &losing, &moved].map(|c| rebalances(rule, c));
             assert_eq!(actual, expected, "{rule:?}");
         }
+    }
+
+    #[test]
+    fn a_rebalance_goes_before_collecting() {
+        let engine = DecisionEngine::default();
+        let mut context = create_test_context(false, Decimal::ZERO);
+        context.position.pnl.pending_fees_usd = Decimal::from(8);
+        context.position.pnl.pending_rewards_usd = Decimal::from(8);
+
+        let (decision, reason) = engine.decide(&context);
+        assert!(matches!(decision, Decision::Rebalance { .. }), "{reason}");
+
+        context.hours_since_rebalance = 1;
+        let (decision, reason) = engine.decide(&context);
+        assert!(matches!(decision, Decision::CollectFees));
+        assert!(reason.contains("16.00 USD"), "{reason}");
     }
 
     #[test]

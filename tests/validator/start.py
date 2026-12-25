@@ -47,7 +47,9 @@ def main() -> None:
     tick = int.from_bytes(data[81:85], "little", signed=True)
 
     required = [POOL, key(8), key(133), key(213)]
-    required += [mint for mint in (key(101), key(181)) if mint != NATIVE_MINT]
+    # The tokens of the pool, and the ones of its rewards. Those that it does not have are zeros
+    mints = {key(101), key(181), key(269), key(397), key(525)}
+    required += sorted(mints - {NATIVE_MINT, base58(bytes(32))})
     size = spacing * TICKS_PER_ARRAY
     start = tick // size * size
     optional = [derived_address("string:oracle", f"pubkey:{POOL}")]

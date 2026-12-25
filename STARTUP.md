@@ -137,7 +137,7 @@ curl http://localhost:8080/api/v1/health
 
 Expected response:
 ```json
-{"status":"healthy","version":"0.3.3"}
+{"status":"healthy","version":"0.4.0"}
 ```
 
 **Available endpoints:**
@@ -203,6 +203,9 @@ cargo run --bin clmm-lp-cli -- analyze --pool <POOL_ADDRESS> --days 30
 # Backtest a strategy with the real history of the pool
 cargo run --bin clmm-lp-cli -- backtest --pool <POOL_ADDRESS> \
   --capital 10000 --lower 50 --upper 70 --strategy periodic
+
+# The API records every hour the liquidity of the pools with a strategy or a position. With
+# DATABASE_URL set, the backtest uses it instead of the current one
 
 # Find the best range and strategy
 cargo run --bin clmm-lp-cli -- optimize --pool <POOL_ADDRESS> \

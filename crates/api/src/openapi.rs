@@ -5,11 +5,11 @@
 use crate::handlers;
 use crate::models::{
     ActionResponse, CloseAllResponse, CreateStrategyRequest, DecreaseRequest, HealthResponse,
-    IncreaseRequest, ListOperationsResponse, ListPoolsResponse, ListPositionsResponse,
-    ListStrategiesResponse, MessageResponse, OpenPositionRequest, OperationResponse, PnLResponse,
-    PoolResponse, PoolStateResponse, PortfolioAnalyticsResponse, PositionResponse,
-    RebalanceRequest, RepeatableDecreaseRequest, SimulationRequest, SimulationResponse,
-    StrategyPerformanceResponse, StrategyResponse,
+    IncreaseRequest, ListDecisionsResponse, ListOperationsResponse, ListPoolsResponse,
+    ListPositionsResponse, ListStrategiesResponse, MessageResponse, OpenPositionRequest,
+    OperationResponse, PnLResponse, PoolResponse, PoolStateResponse, PortfolioAnalyticsResponse,
+    PositionResponse, RebalanceRequest, RepeatableDecreaseRequest, SimulationRequest,
+    SimulationResponse, StrategyPerformanceResponse, StrategyResponse, StrategyResultsResponse,
 };
 use utoipa::OpenApi;
 
@@ -62,6 +62,7 @@ use utoipa::OpenApi;
         // Operation endpoints
         handlers::list_operations,
         handlers::get_operation,
+        handlers::retry_operation,
         // Strategy endpoints
         handlers::list_strategies,
         handlers::get_strategy,
@@ -71,6 +72,8 @@ use utoipa::OpenApi;
         handlers::start_strategy,
         handlers::stop_strategy,
         handlers::get_strategy_performance,
+        handlers::list_strategy_results,
+        handlers::list_strategy_decisions,
         // Pool endpoints
         handlers::list_pools,
         handlers::get_pool,
@@ -103,6 +106,8 @@ use utoipa::OpenApi;
             ListStrategiesResponse,
             StrategyResponse,
             StrategyPerformanceResponse,
+            StrategyResultsResponse,
+            ListDecisionsResponse,
             CreateStrategyRequest,
             // Pools
             ListPoolsResponse,

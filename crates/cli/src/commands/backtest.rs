@@ -2,9 +2,9 @@
 
 use super::{CostArgs, load_market};
 use crate::output::{BacktestReport, write_report};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
-use clmm_lp_data::prelude::PoolMarket;
+use clmm_lp_data::prelude::{Database, PoolMarket};
 use clmm_lp_domain::prelude::{Price, PriceRange};
 use clmm_lp_optimization::prelude::StrategyChoice;
 use clmm_lp_simulation::prelude::*;
@@ -94,9 +94,22 @@ pub async fn run_backtest(args: BacktestArgs) -> Result<()> {
     if args.lower <= Decimal::ZERO || args.lower >= args.upper {
         bail!("--lower must be positive and less than --upper");
     }
-    let market = load_market(&args.pool, args.days * 24).await?;
+    let mut market = load_market(&args.pool, args.days * 24).await?;
+    if let Ok(url) = std::env::var("DATABASE_URL")
+        && let Err(e) = load_liquidity(&mut market, &url).await
+    {
+        eprintln!("⚠️  Using the current liquidity: {e:#}");
+    }
     let report = backtest(&args, &market)?;
     write_report(&report, &report.document(), args.output.as_deref())
+}
+
+/// Reads the liquidity that the API server recorded in its database.
+async fn load_liquidity(market: &mut PoolMarket, database_url: &str) -> Result<()> {
+    let database = Database::connect(database_url)
+        .await
+        .context("Cannot connect to the database")?;
+    market.load_liquidity(&database).await
 }
 
 fn backtest(args: &BacktestArgs, market: &PoolMarket) -> Result<BacktestReport> {
@@ -108,7 +121,7 @@ fn backtest(args: &BacktestArgs, market: &PoolMarket) -> Result<BacktestReport> 
         &market.config(args.capital, range, args.costs.into()),
         &market.prices(),
         &market.volume(),
-        &market.liquidity,
+        &market.hourly_liquidity(),
         &*strategy.build(width),
     )?
     .summary;
