@@ -113,8 +113,10 @@ export default function PositionDetail() {
                   <span className="text-yellow-500">{formatPercent(position.pnl.il_pct)}</span>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  PnL, earned fees and IL count since {formatDate(position.pnl.tracked_since ?? '')}, when
-                  tracking started or the liquidity last changed. Prices from {formatDate(position.pnl.valued_at ?? '')}.
+                  PnL, earned fees and IL count since{' '}
+                  {position.pnl.tracked_since ? `${formatDate(position.pnl.tracked_since)}, when` : 'the moment when'}{' '}
+                  tracking started or the liquidity last changed.
+                  {position.pnl.valued_at && ` Prices from ${formatDate(position.pnl.valued_at)}.`}
                 </p>
               </>
             )}

@@ -341,6 +341,21 @@ impl RpcProvider {
         &self,
         signature: &Signature,
     ) -> Result<TransactionEffects> {
+        self.read_transaction(signature, TransactionEffects::from_json)
+            .await
+    }
+
+    /// Gets the wallet that signed and paid a confirmed transaction.
+    pub async fn get_transaction_payer(&self, signature: &Signature) -> Result<Pubkey> {
+        self.read_transaction(signature, payer_from_json).await
+    }
+
+    async fn read_transaction<T>(
+        &self,
+        signature: &Signature,
+        read: impl Fn(&serde_json::Value) -> Option<T>,
+    ) -> Result<T> {
+        let read = &read;
         let params = serde_json::json!([
             signature.to_string(),
             {
@@ -356,8 +371,7 @@ impl RpcProvider {
                     .send(RpcRequest::GetTransaction, params)
                     .await
                     .context("Failed to get the transaction")?;
-                TransactionEffects::from_json(&transaction)
-                    .context("The transaction is not available yet")
+                read(&transaction).context("The transaction is not available yet")
             }
         })
         .await
@@ -497,22 +511,35 @@ impl TransactionEffects {
 pub const NATIVE_MINT: Pubkey =
     Pubkey::from_str_const("So11111111111111111111111111111111111111112");
 
+/// The first account of a transaction is the one that pays it.
+fn payer_from_json(transaction: &serde_json::Value) -> Option<Pubkey> {
+    transaction
+        .pointer("/transaction/message/accountKeys/0")?
+        .as_str()?
+        .parse()
+        .ok()
+}
+
 fn websocket_url(url: &str) -> String {
     let url = url.replacen("http", "ws", 1);
-    let (base, port) = match url.trim_end_matches('/').rsplit_once(':') {
-        Some((base, port)) => (base, port.parse::<u16>().ok()),
-        None => return url,
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url;
     };
-    match port.and_then(|port| port.checked_add(1)) {
-        Some(port) => format!("{base}:{port}"),
+    let (host, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+    let next = host
+        .rsplit_once(':')
+        .and_then(|(name, port)| Some((name, port.parse::<u16>().ok()?.checked_add(1)?)));
+    match next {
+        Some((name, port)) => format!("{scheme}://{name}:{port}{}", path.trim_end_matches('/')),
         None => url,
     }
 }
 
 /// Calculates exponential backoff delay.
 fn calculate_backoff(retry: u32, base_ms: u64, max_ms: u64) -> u64 {
-    let delay = base_ms * 2u64.pow(retry);
-    delay.min(max_ms)
+    base_ms
+        .saturating_mul(2u64.saturating_pow(retry))
+        .min(max_ms)
 }
 
 #[cfg(test)]
@@ -526,6 +553,7 @@ mod tests {
         assert_eq!(calculate_backoff(2, 100, 5000), 400);
         assert_eq!(calculate_backoff(3, 100, 5000), 800);
         assert_eq!(calculate_backoff(10, 100, 5000), 5000); // Capped at max
+        assert_eq!(calculate_backoff(200, 100, 5000), 5000);
     }
 
     #[test]
@@ -558,6 +586,7 @@ mod tests {
                 "wss://api.devnet.solana.com",
             ),
             ("http://127.0.0.1:8899", "ws://127.0.0.1:8900"),
+            ("http://127.0.0.1:8899/rpc", "ws://127.0.0.1:8900/rpc"),
             (
                 "https://rpc.example.com/?api-key=a",
                 "wss://rpc.example.com/?api-key=a",
@@ -565,6 +594,16 @@ mod tests {
         ] {
             assert_eq!(websocket_url(http), ws);
         }
+    }
+
+    #[test]
+    fn the_first_account_pays() {
+        let payer = Pubkey::new_unique();
+        let keys = [payer.to_string(), Pubkey::new_unique().to_string()];
+        let transaction =
+            serde_json::json!({"transaction": {"message": {"accountKeys": keys}}, "meta": {}});
+        assert_eq!(payer_from_json(&transaction), Some(payer));
+        assert_eq!(payer_from_json(&serde_json::Value::Null), None);
     }
 
     #[test]

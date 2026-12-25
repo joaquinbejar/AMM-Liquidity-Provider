@@ -5,9 +5,9 @@
 
 use crate::error::{ApiError, ApiResult, ErrorResponse};
 use crate::models::{
-    ActionResponse, CloseAllResponse, CloseFailure, DEFAULT_SLIPPAGE_BPS, DecreaseRequest,
-    IncreaseRequest, ListPositionsResponse, OpenPositionRequest, OperationResponse, PnLResponse,
-    PositionResponse, RebalanceRequest,
+    ActionResponse, CloseAllResponse, CloseFailure, DEFAULT_SLIPPAGE_BPS, IncreaseRequest,
+    ListPositionsResponse, OpenPositionRequest, OperationResponse, PnLResponse, PositionResponse,
+    RebalanceRequest, RepeatableDecreaseRequest,
 };
 use crate::state::AppState;
 use axum::{
@@ -222,7 +222,7 @@ pub async fn increase_position(
     params(
         ("address" = String, Path, description = "Position address")
     ),
-    request_body = DecreaseRequest,
+    request_body = RepeatableDecreaseRequest,
     responses(
         (status = 200, description = "Dry run: it was simulated", body = ActionResponse),
         (status = 202, description = "Operation started", body = ActionResponse),
@@ -235,15 +235,15 @@ pub async fn increase_position(
 pub async fn decrease_position(
     State(state): State<AppState>,
     Path(address): Path<String>,
-    Json(body): Json<DecreaseRequest>,
+    Json(body): Json<RepeatableDecreaseRequest>,
 ) -> ActionResult {
     let position = find(&state, &address).await?;
     let request = OperationRequest::Decrease {
         position: position.address,
-        liquidity: share(position.on_chain.liquidity, body.liquidity_pct)?,
+        liquidity: share(position.on_chain.liquidity, body.decrease.liquidity_pct)?,
     };
-    let slippage = body.slippage_tolerance_bps;
-    change(&state, &position, None, request, slippage).await
+    let slippage = body.decrease.slippage_tolerance_bps;
+    change(&state, &position, body.operation_id, request, slippage).await
 }
 
 /// Calculates a percentage of the liquidity.

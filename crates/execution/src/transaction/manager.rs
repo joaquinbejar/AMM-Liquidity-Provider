@@ -31,6 +31,10 @@ const EXPIRY_MARGIN: u64 = 32;
 
 const MICRO_LAMPORTS: u128 = 1_000_000;
 
+/// Lowest price of a compute unit, in micro-lamports. Many blocks accept
+/// transactions without a priority fee, but not when the network is busy.
+const MIN_PRIORITY_PRICE: u64 = 10_000;
+
 /// How much to pay for priority, compared with the recent transactions that write
 /// in the same accounts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -166,10 +170,24 @@ impl TransactionManager {
         wallet: &Wallet,
         action: &Action,
     ) -> Result<PreparedTransaction, ExecutionError> {
+        self.prepare_again(wallet, action, 0).await
+    }
+
+    /// The same as [`Self::prepare`], with twice the priority fee for each previous
+    /// failure, within the limit.
+    ///
+    /// # Errors
+    /// The same as [`Self::prepare`].
+    pub async fn prepare_again(
+        &self,
+        wallet: &Wallet,
+        action: &Action,
+        failures: u32,
+    ) -> Result<PreparedTransaction, ExecutionError> {
         let payer = wallet.pubkey();
         let simulation = self.simulate(&payer, action).await?;
         let limit = compute_limit(simulation.compute_units);
-        let price = self.priority_price(action, limit).await;
+        let price = self.priority_price(action, limit, failures).await;
 
         let (blockhash, last_valid_block_height) = self.provider.get_latest_blockhash().await?;
         let mut transaction = Transaction::new_unsigned(message(&payer, action, limit, price));
@@ -266,7 +284,7 @@ impl TransactionManager {
     }
 
     /// Price of a compute unit in micro-lamports, within the limit.
-    async fn priority_price(&self, action: &Action, compute_limit: u32) -> u64 {
+    async fn priority_price(&self, action: &Action, compute_limit: u32, failures: u32) -> u64 {
         let mut accounts: Vec<Pubkey> = action
             .instructions
             .iter()
@@ -286,8 +304,11 @@ impl TransactionManager {
             .unwrap_or_default();
         let max = u128::from(self.config.max_priority_fee_lamports) * MICRO_LAMPORTS
             / u128::from(compute_limit.max(1));
-        percentile(fees, self.config.priority.percentile())
-            .min(u64::try_from(max).unwrap_or(u64::MAX))
+        priority(
+            percentile(fees, self.config.priority.percentile()),
+            failures,
+            u64::try_from(max).unwrap_or(u64::MAX),
+        )
     }
 }
 
@@ -303,6 +324,13 @@ fn percentile(mut values: Vec<u64>, percentile: usize) -> u64 {
     values.sort_unstable();
     let index = values.len() * percentile / 100;
     values.get(index).copied().unwrap_or_default()
+}
+
+fn priority(recent: u64, failures: u32, max: u64) -> u64 {
+    recent
+        .max(MIN_PRIORITY_PRICE)
+        .saturating_mul(2_u64.saturating_pow(failures))
+        .min(max)
 }
 
 fn message(payer: &Pubkey, action: &Action, compute_limit: u32, price: u64) -> Message {
@@ -362,6 +390,15 @@ mod tests {
         assert_eq!(percentile(fees.clone(), 50), 3);
         assert_eq!(percentile(fees, 95), 5);
         assert_eq!(percentile(vec![], 50), 0);
+    }
+
+    #[test]
+    fn priority_has_a_minimum_and_grows_with_each_failure() {
+        assert_eq!(priority(0, 0, u64::MAX), MIN_PRIORITY_PRICE);
+        assert_eq!(priority(50_000, 0, u64::MAX), 50_000);
+        assert_eq!(priority(50_000, 2, u64::MAX), 200_000);
+        assert_eq!(priority(50_000, 100, 700_000), 700_000);
+        assert_eq!(priority(0, 0, 5), 5);
     }
 
     #[test]

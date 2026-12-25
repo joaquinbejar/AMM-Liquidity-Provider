@@ -137,7 +137,7 @@ curl http://localhost:8080/api/v1/health
 
 Expected response:
 ```json
-{"status":"healthy","version":"0.3.1"}
+{"status":"healthy","version":"0.3.2"}
 ```
 
 **Available endpoints:**
@@ -145,7 +145,7 @@ Expected response:
 - Swagger UI: `http://localhost:8080/docs`
 - WebSocket: `ws://localhost:8080/api/v1/ws/positions` and `/api/v1/ws/alerts`
 
-Everything except the health probes requires the key: send it as `X-API-Key`, or save it in the Settings page of the dashboard.
+Everything except the health probes and the API documentation requires the key: send it as `X-API-Key`, or save it in the Settings page of the dashboard.
 
 ### Step 6: Start the Web Dashboard
 

@@ -1,6 +1,6 @@
 [package]
 name = "clmm-lp-execution"
-version = "0.3.1"
+version = "0.3.2"
 authors = { workspace = true }
 edition = "2024"
 license = { workspace = true }

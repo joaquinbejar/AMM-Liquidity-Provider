@@ -97,6 +97,7 @@ impl MarketDataProvider for BirdeyeProvider {
             .get(&url)
             .header("X-API-KEY", &self.api_key)
             .header("accept", "application/json")
+            .timeout(std::time::Duration::from_secs(20))
             .send()
             .await?;
 

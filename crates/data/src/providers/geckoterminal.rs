@@ -128,6 +128,10 @@ impl GeckoTerminalProvider {
                 .send()
                 .await?;
 
+            // It must not look like the pool is newer than it is
+            if response.status().as_u16() == 429 {
+                bail!("GeckoTerminal does not accept more requests for now: try again in a minute");
+            }
             // Without a subscription only the last months are available
             if !candles.is_empty() && response.status().is_client_error() {
                 break;
@@ -198,16 +202,20 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    /// Answers one request per body and returns the URL.
     async fn server(bodies: Vec<String>) -> String {
+        answers(bodies.into_iter().map(|body| ("200 OK", body)).collect()).await
+    }
+
+    /// Answers one request per status and body, and returns the URL.
+    async fn answers(answers: Vec<(&'static str, String)>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
-            for body in bodies {
+            for (status, body) in answers {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let _ = stream.read(&mut [0; 4096]).await.unwrap();
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
                      Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
@@ -274,6 +282,22 @@ mod tests {
 
         assert_eq!(history.candles.len(), 1005);
         assert_eq!(history.candles[1004].timestamp, newest);
+    }
+
+    #[tokio::test]
+    async fn only_the_limit_of_the_history_shortens_it() {
+        let candles: Vec<_> = (0..1000)
+            .map(|i| format!("[{}, 1, 1, 1, 2, 3]", (2000 - i) * HOUR))
+            .collect();
+        let page = body(&candles.join(","));
+        for (status, works) in [("401 Unauthorized", true), ("429 Too Many Requests", false)] {
+            let pages = vec![("200 OK", page.clone()), (status, String::new())];
+            let result = GeckoTerminalProvider::new()
+                .with_base_url(answers(pages).await)
+                .get_pool_history("pool", "mint-a", 0, 2000 * HOUR)
+                .await;
+            assert_eq!(result.is_ok(), works, "{status}");
+        }
     }
 
     #[tokio::test]

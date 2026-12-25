@@ -44,6 +44,10 @@ jobs:
       - name: Fetch baseline branch
         if: github.event_name != 'push'
         run: git fetch origin main:refs/remotes/origin/main
+      - name: Find the previous release
+        id: previous
+        if: github.event_name == 'push'
+        run: echo "tag=$(git describe --tags --abbrev=0 --match 'v*' HEAD^)" >> "$GITHUB_OUTPUT"
       - name: Install dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y make libfontconfig1-dev pkg-config build-essential
@@ -53,7 +57,7 @@ jobs:
           package: ${{ matrix.crate }}
           feature-group: all-features
           rust-toolchain: "1.100.1"
-          # On tag pushes compare against the previous commit; on PRs and manual
+          # On tag pushes compare against the previous release; on PRs and manual
           # runs compare against the remote main (the PR checkout has no local
           # `main` branch, only `origin/main`)
-          baseline-rev: ${{ github.event_name == 'push' && 'HEAD~1' || 'origin/main' }}
+          baseline-rev: ${{ steps.previous.outputs.tag || 'origin/main' }}

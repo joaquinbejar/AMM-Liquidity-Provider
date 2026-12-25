@@ -227,6 +227,11 @@ impl Operator {
             .get(id)
             .await?
             .with_context(|| format!("There is no operation {id}"))?;
+        if operation.status == OperationStatus::Running
+            && let Some(first) = operation.signatures.first()
+        {
+            self.check_payer(&first.parse()?).await?;
+        }
 
         while operation.status == OperationStatus::Running && !self.stopping.load(Ordering::Relaxed)
         {
@@ -261,11 +266,13 @@ impl Operator {
     /// Does a step. Returns whether there can be another one now.
     async fn step(&self, operation: &mut Operation) -> anyhow::Result<bool> {
         let result = match operation.pending.clone() {
-            Some(pending) => self
-                .transactions
-                .resolve(&pending)
-                .await
-                .map(|effects| Progress::Confirmed(pending.signature, effects)),
+            Some(pending) => match self.transactions.resolve(&pending).await {
+                Ok(effects) => {
+                    self.check_payer(&pending.signature).await?;
+                    Ok(Progress::Confirmed(pending.signature, effects))
+                }
+                Err(e) => Err(e),
+            },
             None => self.attempt(operation).await,
         };
 
@@ -301,7 +308,10 @@ impl Operator {
         let Some(action) = self.action(&wallet.pubkey(), operation).await? else {
             return Ok(Progress::Skipped);
         };
-        let prepared = self.transactions.prepare(wallet, &action).await?;
+        let prepared = self
+            .transactions
+            .prepare_again(wallet, &action, operation.attempts)
+            .await?;
 
         if !self.guard.may_execute().await {
             warn!(operation = %operation.id, "This replica does not execute any more");
@@ -451,7 +461,8 @@ impl Operator {
         let price = if plan.sell_a { price } else { 1.0 / price };
         let expected = plan.amount as f64 * price * (1.0 - fee_rate);
         let impact = 1.0 - swap.estimated_out as f64 / expected;
-        if impact > f64::from(operation.slippage_bps) / 10_000.0 {
+        // It is not a number if nothing was expected
+        if impact.is_nan() || impact > f64::from(operation.slippage_bps) / 10_000.0 {
             return Err(ExecutionError::Rejected(format!(
                 "the swap would move the price {:.2}%",
                 impact * 100.0
@@ -590,6 +601,19 @@ impl Operator {
         self.positions.get_position(&address.to_string()).await
     }
 
+    /// Checks that this wallet is the one that started an operation. With another
+    /// one, its tokens would be out of reach, and the ones of this wallet at risk.
+    async fn check_payer(&self, signature: &Signature) -> anyhow::Result<()> {
+        let wallet = self.signer()?.pubkey();
+        let payer = self.provider.get_transaction_payer(signature).await?;
+        anyhow::ensure!(
+            payer == wallet,
+            "it was started by the wallet {payer}, and this one is {wallet}: \
+             use the first one again to finish it"
+        );
+        Ok(())
+    }
+
     fn signer(&self) -> Result<&Wallet, ExecutionError> {
         self.wallet
             .as_deref()
@@ -624,6 +648,10 @@ impl Operator {
         if operation.attempts >= limit || (untouched && hopeless) {
             operation.status = OperationStatus::Failed;
             operation.retry_at = None;
+            if operation.step == Step::Open {
+                // It was never opened
+                operation.new_position = None;
+            }
             let (held_a, held_b) = operation.held();
             if !untouched && (held_a, held_b) != (0, 0) {
                 message = format!(
@@ -718,7 +746,8 @@ impl Market {
     }
 }
 
-/// Moves a range, with the same width, if the price is not near its center.
+/// Moves a range, with the same width, if the price is not near its center. It never
+/// leaves the limits of Orca.
 fn follow(tick: i32, (lower, upper): (i32, i32), spacing: u16) -> (i32, i32) {
     let width = upper - lower;
     let center = lower + width / 2;
@@ -727,7 +756,10 @@ fn follow(tick: i32, (lower, upper): (i32, i32), spacing: u16) -> (i32, i32) {
     }
     let spacing = i32::from(spacing.max(1));
     let shift = (f64::from(tick - center) / f64::from(spacing)).round() as i32 * spacing;
-    (lower + shift, upper + shift)
+    let highest = MAX_TICK / spacing * spacing;
+    // First the upper limit, so a range that does not fit starts at the lower one
+    let lower = (lower + shift).min(highest - width).max(-highest);
+    (lower, lower + width)
 }
 
 #[cfg(test)]
@@ -740,6 +772,9 @@ mod tests {
         assert_eq!(follow(20, (-100, 100), 8), (-100, 100));
         assert_eq!(follow(90, (-100, 100), 8), (-12, 188));
         assert_eq!(follow(-90, (-100, 100), 8), (-188, 12));
+        // Near the limits, that are 443632 for this spacing
+        assert_eq!(follow(443_600, (0, 800), 8), (442_832, 443_632));
+        assert_eq!(follow(-443_600, (0, 800), 8), (-443_632, -442_832));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 // WebSocket client for real-time updates
 
-import { getApiKey } from './auth'
+import { getApiKey, isValidKey } from './auth'
 import type { Operation, Position } from './api'
 
 export type PositionUpdate = {
@@ -39,6 +39,8 @@ class WebSocketClient<T> {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     // Browsers cannot set headers here, so the key travels as a subprotocol
     const apiKey = getApiKey()
+    // The constructor would throw. The Settings page explains it
+    if (!isValidKey(apiKey)) return
     const protocols = apiKey ? ['clmm.v1', `clmm.auth.${apiKey}`] : ['clmm.v1']
     const ws = new WebSocket(`${protocol}//${window.location.host}${this.endpoint}`, protocols)
     this.ws = ws

@@ -257,7 +257,16 @@ async fn operations_work_on_chain() -> Result<()> {
     let held = stopped.held();
     assert!(held.0 > 0 && held.1 > 0);
 
-    // Another one continues, without closing again
+    // Not with another wallet: it does not have the tokens
+    let other = Wallet::from_keypair(Keypair::new(), "other");
+    let stranger = setup
+        .operator(10, setup.sol_price)
+        .with_wallet(Arc::new(other));
+    let error = stranger.run(operation.id).await.unwrap_err().to_string();
+    assert!(error.contains("started by the wallet"), "{error}");
+    assert_eq!(setup.store.get(operation.id).await?, Some(stopped.clone()));
+
+    // Another replica continues, without closing again
     let done = setup
         .operator(10, setup.sol_price)
         .run(operation.id)
