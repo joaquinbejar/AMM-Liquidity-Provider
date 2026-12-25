@@ -1,13 +1,15 @@
 [package]
 name = "clmm-lp-execution"
-version = "0.3.0"
+version = "0.3.1"
 authors = { workspace = true }
 edition = "2024"
 license = { workspace = true }
 repository = { workspace = true }
-homepage = { workspace = true }
-documentation = { workspace = true }
-description = { workspace = true }
+documentation = "https://docs.rs/clmm-lp-execution"
+description = "Monitors Orca Whirlpools positions and executes changes that survive a restart"
+readme = "README.md"
+keywords = ["solana", "orca", "clmm", "defi", "trading"]
+categories = ["finance"]
 
 [dependencies]
 clmm-lp-protocols = { workspace = true }

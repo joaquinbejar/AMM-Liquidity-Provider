@@ -1,13 +1,15 @@
 [package]
 name = "clmm-lp-domain"
-version = "0.3.0"
+version = "0.3.1"
 authors = { workspace = true }
 edition = "2024"
 license = { workspace = true }
 repository = { workspace = true }
-homepage = { workspace = true }
-documentation = { workspace = true }
-description = { workspace = true }
+documentation = "https://docs.rs/clmm-lp-domain"
+description = "Concentrated liquidity math: ticks, prices, token amounts, fees and impermanent loss"
+readme = "README.md"
+keywords = ["amm", "clmm", "defi", "liquidity", "finance"]
+categories = ["finance", "mathematics"]
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }

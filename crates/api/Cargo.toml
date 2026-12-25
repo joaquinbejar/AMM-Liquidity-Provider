@@ -1,13 +1,15 @@
 [package]
 name = "clmm-lp-api"
-version = "0.3.0"
+version = "0.3.1"
 authors = { workspace = true }
 edition = "2024"
 license = { workspace = true }
 repository = { workspace = true }
-homepage = { workspace = true }
-documentation = { workspace = true }
-description = { workspace = true }
+documentation = "https://docs.rs/clmm-lp-api"
+description = "REST and WebSocket server to manage concentrated liquidity positions on Orca Whirlpools"
+readme = "README.md"
+keywords = ["solana", "orca", "clmm", "defi", "rest-api"]
+categories = ["finance", "web-programming::http-server"]
 
 [[bin]]
 name = "clmm-lp-api"

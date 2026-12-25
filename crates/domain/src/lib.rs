@@ -11,3 +11,8 @@ pub mod math;
 /// Metrics for analysis.
 pub mod metrics;
 pub mod value_objects;
+
+/// Compiles the examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeExamples;

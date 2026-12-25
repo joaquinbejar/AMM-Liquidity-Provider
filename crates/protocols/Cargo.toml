@@ -1,13 +1,15 @@
 [package]
 name = "clmm-lp-protocols"
-version = "0.3.0"
+version = "0.3.1"
 authors = { workspace = true }
 edition = "2024"
 license = { workspace = true }
 repository = { workspace = true }
-homepage = { workspace = true }
-documentation = { workspace = true }
-description = { workspace = true }
+documentation = "https://docs.rs/clmm-lp-protocols"
+description = "Reads Orca Whirlpools pools and positions on Solana, and builds their transactions"
+readme = "README.md"
+keywords = ["solana", "orca", "whirlpool", "clmm", "defi"]
+categories = ["finance", "api-bindings"]
 
 [dependencies]
 solana-client = { workspace = true }

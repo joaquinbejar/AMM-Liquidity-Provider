@@ -52,3 +52,8 @@ pub use openapi::ApiDoc;
 pub use server::{ApiServer, ServerConfig};
 pub use state::AppState;
 pub use tracking::TrackingConfig;
+
+/// Compiles the examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeExamples;
